@@ -13,11 +13,7 @@ export const REQUIRED_DOCS = [
   "docs/packaging.md",
   "docs/development.md",
 ];
-
-export const EVERGREEN_DOCS = REQUIRED_DOCS.filter(
-  (path) => path !== "CHANGELOG.md",
-);
-
+export const EVERGREEN_DOCS = REQUIRED_DOCS.filter((p) => p !== "CHANGELOG.md");
 export const BANNED_LEGACY_PATTERNS = [
   { label: "--preset", pattern: /(^|[\s`'"(])--preset\b/ },
   { label: "--serve", pattern: /(^|[\s`'"(])--serve\b/ },
@@ -26,231 +22,170 @@ export const BANNED_LEGACY_PATTERNS = [
   { label: "strip-ansi-escapes", pattern: /\bstrip-ansi-escapes\b/ },
   { label: "rustix", pattern: /\brustix\b/ },
 ];
-
 const NON_RUNTIME_ENV_VARS = new Set([
   "FERRYMAN_TYPES_DIR",
   "FERRYMAN_PDF_PROBE",
   "FERRYMAN_PDF_TEST_OUTPUT",
 ]);
 
-function stripCode(markdown) {
-  return markdown
+export function extractLocalLinks(md) {
+  const cleaned = md
     .replace(/^```[\s\S]*?^```/gm, "")
     .replace(/^~~~[\s\S]*?^~~~/gm, "")
     .replace(/`[^`\n]*`/g, "");
-}
-
-export function extractLocalLinks(markdown) {
-  const cleaned = stripCode(markdown);
-  const links = [];
-  const pattern = /!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
-  for (const match of cleaned.matchAll(pattern)) {
-    const raw = match[1].replace(/^<|>$/g, "");
-    if (!raw || raw.startsWith("#") || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
+  const out = [];
+  for (const m of cleaned.matchAll(
+    /!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g,
+  )) {
+    const raw = m[1].replace(/^<|>$/g, "");
+    if (!raw || raw.startsWith("#") || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw))
       continue;
-    }
-    const target = raw.split("#")[0].split("?")[0];
-    if (target) links.push(target);
+    const t = raw.split("#")[0].split("?")[0];
+    if (t) out.push(t);
   }
-  return links;
+  return out;
 }
 
-export function extractCliFlags(cliSource) {
-  const structMatch = /struct\s+Cli\s*\{([\s\S]*?)^\}/m.exec(cliSource);
-  if (!structMatch) {
-    throw new Error("Could not locate `struct Cli` in CLI source");
-  }
-  const body = structMatch[1];
+export function extractCliFlags(src) {
+  const m = /struct\s+Cli\s*\{([\s\S]*?)^\}/m.exec(src);
+  if (!m) throw new Error("Could not locate `struct Cli` in CLI source");
   const flags = [];
-  const lines = body.split("\n");
   let sawArg = false;
-  let explicitLong = null;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("#[arg(")) {
+  let explicit = null;
+  for (const line of m[1].split("\n")) {
+    const t = line.trim();
+    if (t.startsWith("#[arg(")) {
       sawArg = true;
-      const custom = /long\s*=\s*"([^"]+)"/.exec(trimmed);
-      if (custom) explicitLong = custom[1];
-      continue;
-    }
-    if (
-      !sawArg ||
-      trimmed.startsWith("///") ||
-      trimmed.startsWith("//") ||
-      !trimmed
-    ) {
-      continue;
-    }
-    const field = /^([a-z_][a-z0-9_]*)\s*:/.exec(trimmed);
-    if (field) {
-      const flag = explicitLong ?? field[1].replaceAll("_", "-");
-      flags.push(`--${flag}`);
-      sawArg = false;
-      explicitLong = null;
+      const c = /long\s*=\s*"([^"]+)"/.exec(t);
+      if (c) explicit = c[1];
+    } else if (sawArg && t && !t.startsWith("//")) {
+      const f = /^([a-z_][a-z0-9_]*)\s*:/.exec(t);
+      if (f) {
+        flags.push(`--${explicit ?? f[1].replaceAll("_", "-")}`);
+        sawArg = false;
+        explicit = null;
+      }
     }
   }
   return flags;
 }
 
-export function stripTestModule(rustSource) {
+export function stripTestModule(src) {
   let out = "";
-  let cursor = 0;
-  const pattern =
-    /#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[a-zA-Z0-9_]+\s*\{/g;
-  for (const match of rustSource.matchAll(pattern)) {
-    const start = match.index ?? 0;
-    if (start < cursor) continue;
-    out += rustSource.slice(cursor, start);
+  let cur = 0;
+  for (const m of src.matchAll(
+    /#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[a-zA-Z0-9_]+\s*\{/g,
+  )) {
+    const start = m.index ?? 0;
+    if (start < cur) continue;
+    out += src.slice(cur, start);
     let depth = 0;
-    let i = start + match[0].length - 1;
-    for (; i < rustSource.length; i++) {
-      if (rustSource[i] === "{") depth++;
-      else if (rustSource[i] === "}") {
-        depth--;
-        if (depth === 0) {
-          i++;
-          break;
-        }
+    let i = start + m[0].length - 1;
+    for (; i < src.length; i++) {
+      if (src[i] === "{") depth++;
+      else if (src[i] === "}" && --depth === 0) {
+        i++;
+        break;
       }
     }
-    cursor = i;
+    cur = i;
   }
-  out += rustSource.slice(cursor);
-  return out;
+  return out + src.slice(cur);
 }
 
-export function extractRuntimeEnvVars(rustSource) {
-  const nonTest = stripTestModule(rustSource);
+export function extractRuntimeEnvVars(src) {
   const vars = new Set();
-  const pattern = /env::var(?:_os)?\s*\(\s*"(FERRYMAN_[A-Z0-9_]+)"/g;
-  for (const match of nonTest.matchAll(pattern)) {
-    if (!NON_RUNTIME_ENV_VARS.has(match[1])) {
-      vars.add(match[1]);
-    }
+  for (const m of stripTestModule(src).matchAll(
+    /env::var(?:_os)?\s*\(\s*"(FERRYMAN_[A-Z0-9_]+)"/g,
+  )) {
+    if (!NON_RUNTIME_ENV_VARS.has(m[1])) vars.add(m[1]);
   }
   return [...vars].sort();
 }
 
-export function findLegacyReferences(markdown) {
-  const hits = [];
-  for (const { label, pattern } of BANNED_LEGACY_PATTERNS) {
-    if (pattern.test(markdown)) {
-      hits.push(label);
-    }
-  }
-  return hits;
+export function findLegacyReferences(md) {
+  return BANNED_LEGACY_PATTERNS.filter((x) => x.pattern.test(md)).map(
+    (x) => x.label,
+  );
 }
 
-async function listRustSourceFiles(dir) {
+async function listRustFiles(dir) {
   const out = [];
-  for (const entry of await readdir(dir, { withFileTypes: true })) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (entry.name === "tests") continue;
-      out.push(...(await listRustSourceFiles(full)));
-    } else if (
-      entry.isFile() &&
-      entry.name.endsWith(".rs") &&
-      entry.name !== "tests.rs" &&
-      entry.name !== "regression_tests.rs"
-    ) {
+  for (const e of await readdir(dir, { withFileTypes: true })) {
+    const full = join(dir, e.name);
+    if (e.isDirectory() && e.name !== "tests")
+      out.push(...(await listRustFiles(full)));
+    else if (
+      e.isFile() &&
+      e.name.endsWith(".rs") &&
+      !["tests.rs", "regression_tests.rs"].includes(e.name)
+    )
       out.push(full);
-    }
   }
   return out;
 }
 
-async function exists(path) {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
+const exists = (p) =>
+  access(p).then(
+    () => true,
+    () => false,
+  );
 
 export async function checkDocs(repoRoot = process.cwd()) {
   const failures = [];
-  const docContents = new Map();
-
+  const docs = new Map();
   for (const rel of REQUIRED_DOCS) {
     const full = join(repoRoot, rel);
-    if (!(await exists(full))) {
-      failures.push(`Missing required documentation file: ${rel}`);
-      continue;
-    }
-    docContents.set(rel, await readFile(full, "utf8"));
+    if (await exists(full)) docs.set(rel, await readFile(full, "utf8"));
+    else failures.push(`Missing required documentation file: ${rel}`);
   }
-
-  for (const [rel, content] of docContents) {
-    const full = join(repoRoot, rel);
-    for (const target of extractLocalLinks(content)) {
-      const resolved = resolve(dirname(full), target);
-      if (!(await exists(resolved))) {
+  for (const [rel, md] of docs) {
+    for (const target of extractLocalLinks(md)) {
+      const resolved = resolve(dirname(join(repoRoot, rel)), target);
+      if (!(await exists(resolved)))
         failures.push(
           `${rel}: broken local link -> ${target} (${relative(repoRoot, resolved)})`,
         );
-      }
     }
   }
-
   for (const rel of EVERGREEN_DOCS) {
-    const content = docContents.get(rel);
-    if (!content) continue;
-    for (const legacy of findLegacyReferences(content)) {
-      failures.push(`${rel}: stale legacy reference "${legacy}"`);
-    }
+    for (const leg of findLegacyReferences(docs.get(rel) ?? ""))
+      failures.push(`${rel}: stale legacy reference "${leg}"`);
   }
-
-  const cliSource = await readFile(
-    join(repoRoot, "crates/ferryman-cli/src/main.rs"),
-    "utf8",
+  const flags = extractCliFlags(
+    await readFile(join(repoRoot, "crates/ferryman-cli/src/main.rs"), "utf8"),
   );
-  const cliDoc = docContents.get("docs/cli.md") ?? "";
-  for (const flag of extractCliFlags(cliSource)) {
-    if (!cliDoc.includes(flag)) {
-      failures.push(`docs/cli.md: missing CLI flag ${flag}`);
-    }
-  }
-
-  const rustFiles = await listRustSourceFiles(join(repoRoot, "crates"));
+  for (const f of flags)
+    if (!(docs.get("docs/cli.md") ?? "").includes(f))
+      failures.push(`docs/cli.md: missing CLI flag ${f}`);
   const envVars = new Set();
-  for (const file of rustFiles) {
-    const src = await readFile(file, "utf8");
-    for (const name of extractRuntimeEnvVars(src)) {
-      envVars.add(name);
-    }
+  for (const file of await listRustFiles(join(repoRoot, "crates"))) {
+    for (const v of extractRuntimeEnvVars(await readFile(file, "utf8")))
+      envVars.add(v);
   }
-  const envDocCorpus = [
-    docContents.get("docs/cli.md") ?? "",
-    docContents.get("docs/deployment.md") ?? "",
-    docContents.get("docs/packaging.md") ?? "",
-  ].join("\n");
-  for (const envVar of [...envVars].sort()) {
-    if (!envDocCorpus.includes(envVar)) {
+  const corpus = ["docs/cli.md", "docs/deployment.md", "docs/packaging.md"]
+    .map((k) => docs.get(k) ?? "")
+    .join("\n");
+  for (const v of [...envVars].sort())
+    if (!corpus.includes(v))
       failures.push(
-        `Missing documentation for runtime environment variable ${envVar}`,
+        `Missing documentation for runtime environment variable ${v}`,
       );
-    }
-  }
-
   return {
     failures,
-    checkedDocs: docContents.size,
-    checkedFlags: extractCliFlags(cliSource).length,
+    checkedDocs: docs.size,
+    checkedFlags: flags.length,
     checkedEnvVars: envVars.size,
   };
 }
 
 if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
-  const result = await checkDocs();
-  if (result.failures.length > 0) {
-    for (const failure of result.failures) {
-      console.error(`ERROR: ${failure}`);
-    }
+  const res = await checkDocs();
+  if (res.failures.length) {
+    res.failures.forEach((f) => console.error(`ERROR: ${f}`));
     process.exit(1);
   }
   console.log(
-    `Documentation check passed (${result.checkedDocs} docs, ${result.checkedFlags} CLI flags, ${result.checkedEnvVars} env vars).`,
+    `Documentation check passed (${res.checkedDocs} docs, ${res.checkedFlags} CLI flags, ${res.checkedEnvVars} env vars).`,
   );
 }

@@ -1,38 +1,28 @@
-//! User storage roots, path normalization, and subtree confinement.
+//! User storage roots, safe subtree confinement, SHA-256 hashing, and document listing API.
 
-use super::{Config, UserIdentity};
-use anyhow::{Context, Result};
+use super::{AppError, AppResult, AppState, Config, UserIdentity};
+use anyhow::{bail, ensure, Context, Result};
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::Json;
+use ferryman::format::Format;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::{Component, Path as FsPath, PathBuf};
+use tokio::io::AsyncReadExt;
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, ts_rs::TS,
+)]
 #[serde(rename_all = "snake_case")]
-#[derive(ts_rs::TS)]
 pub(crate) enum StorageKind {
     Documents,
     RemoteFs,
 }
 
-impl StorageKind {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Documents => "documents",
-            Self::RemoteFs => "remote_fs",
-        }
-    }
-
-    pub(crate) fn from_str(value: &str) -> std::result::Result<Self, String> {
-        match value {
-            "documents" => Ok(Self::Documents),
-            "remote_fs" => Ok(Self::RemoteFs),
-            _ => Err(format!("invalid storage kind: {value}")),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
-#[derive(ts_rs::TS)]
 pub(crate) enum SaveStrategy {
     SiblingSuffix,
     SiblingOverwrite,
@@ -40,56 +30,58 @@ pub(crate) enum SaveStrategy {
     Directory,
 }
 
+#[derive(Deserialize)]
+pub(super) struct DocumentQuery {
+    storage: StorageKind,
+    #[serde(default)]
+    path: String,
+}
+#[derive(Deserialize)]
+pub(super) struct CreateDirectoryRequest {
+    storage: StorageKind,
+    path: String,
+}
+#[derive(Serialize, ts_rs::TS, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DocumentKind {
+    Directory,
+    File,
+}
+#[derive(Serialize, ts_rs::TS)]
+pub(crate) struct DocumentEntry {
+    name: String,
+    path: String,
+    kind: DocumentKind,
+    supported: bool,
+    size: Option<u64>,
+}
+#[derive(Serialize, ts_rs::TS)]
+pub(crate) struct DocumentListing {
+    path: String,
+    parent: Option<String>,
+    entries: Vec<DocumentEntry>,
+}
+
 pub(crate) fn normalize_relative_path(value: &str) -> Result<PathBuf> {
-    let mut normalized = PathBuf::new();
-    for component in FsPath::new(value).components() {
-        match component {
-            Component::Normal(part) if !part.is_empty() => normalized.push(part),
+    let mut out = PathBuf::new();
+    for c in FsPath::new(value).components() {
+        match c {
+            Component::Normal(p) if !p.is_empty() => out.push(p),
             Component::CurDir => {}
-            _ => anyhow::bail!("invalid document path"),
+            _ => bail!("invalid document path"),
         }
     }
-    Ok(normalized)
+    Ok(out)
 }
 
 pub(crate) fn path_for_api(path: &FsPath) -> String {
     path.components()
-        .filter_map(|component| match component {
-            Component::Normal(part) => Some(part.to_string_lossy()),
+        .filter_map(|c| match c {
+            Component::Normal(p) => Some(p.to_string_lossy()),
             _ => None,
         })
         .collect::<Vec<_>>()
         .join("/")
-}
-
-pub(crate) fn storage_root(config: &Config, storage: StorageKind) -> &FsPath {
-    match storage {
-        StorageKind::Documents => &config.user_documents_dir,
-        StorageKind::RemoteFs => &config.remote_fs_dir,
-    }
-}
-
-pub(crate) async fn user_storage_root(
-    config: &Config,
-    identity: &UserIdentity,
-    storage: StorageKind,
-) -> Result<PathBuf> {
-    let configured_root = storage_root(config, storage);
-    let mount_root = tokio::fs::canonicalize(configured_root)
-        .await
-        .with_context(|| {
-            format!(
-                "storage mount is unavailable: {}",
-                configured_root.display()
-            )
-        })?;
-    let user_root = tokio::fs::canonicalize(mount_root.join(&identity.uid))
-        .await
-        .with_context(|| format!("storage is unavailable for user {}", identity.uid))?;
-    if !user_root.starts_with(&mount_root) {
-        anyhow::bail!("user storage escapes its mounted directory");
-    }
-    Ok(user_root)
 }
 
 pub(crate) async fn resolve_storage_path(
@@ -98,13 +90,172 @@ pub(crate) async fn resolve_storage_path(
     storage: StorageKind,
     value: &str,
 ) -> Result<(PathBuf, PathBuf, PathBuf)> {
-    let relative = normalize_relative_path(value)?;
-    let root = user_storage_root(config, identity, storage).await?;
-    let candidate = tokio::fs::canonicalize(root.join(&relative))
+    let rel = normalize_relative_path(value)?;
+    let base = match storage {
+        StorageKind::Documents => &config.user_documents_dir,
+        StorageKind::RemoteFs => &config.remote_fs_dir,
+    };
+    let mount = tokio::fs::canonicalize(base)
         .await
-        .with_context(|| format!("open storage path {}", path_for_api(&relative)))?;
-    if !candidate.starts_with(&root) {
-        anyhow::bail!("storage path escapes its mounted directory");
+        .with_context(|| format!("storage mount is unavailable: {}", base.display()))?;
+    let user = tokio::fs::canonicalize(mount.join(&identity.uid))
+        .await
+        .with_context(|| format!("storage is unavailable for user {}", identity.uid))?;
+    ensure!(
+        user.starts_with(&mount),
+        "user storage escapes its mounted directory"
+    );
+    let cand = tokio::fs::canonicalize(user.join(&rel))
+        .await
+        .with_context(|| format!("open storage path {}", path_for_api(&rel)))?;
+    ensure!(
+        cand.starts_with(&user),
+        "storage path escapes its mounted directory"
+    );
+    Ok((user, cand, rel))
+}
+
+pub(crate) async fn ensure_safe_output_parent(root: &FsPath, target: &FsPath) -> Result<PathBuf> {
+    let root = tokio::fs::canonicalize(root).await?;
+    let rel = target
+        .parent()
+        .context("output path has no parent")?
+        .strip_prefix(&root)
+        .context("output path escapes the user directory")?;
+    let mut cur = root.clone();
+    for comp in rel.components() {
+        let Component::Normal(part) = comp else {
+            bail!("invalid output directory")
+        };
+        let next = cur.join(part);
+        match tokio::fs::create_dir(&next).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let m = tokio::fs::symlink_metadata(&next).await?;
+                ensure!(
+                    m.is_dir() && !m.file_type().is_symlink(),
+                    "output parent is not a safe directory"
+                );
+            }
+            Err(e) => return Err(e.into()),
+        }
+        cur = tokio::fs::canonicalize(&next).await?;
+        ensure!(
+            cur.starts_with(&root),
+            "output directory escapes the user directory"
+        );
     }
-    Ok((root, candidate, relative))
+    Ok(cur)
+}
+
+pub(crate) async fn file_sha256(path: &FsPath) -> Result<String> {
+    let (mut file, mut hasher, mut buf) = (
+        tokio::fs::File::open(path).await?,
+        Sha256::new(),
+        [0u8; 64 * 1024],
+    );
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(hex::encode(hasher.finalize()));
+        }
+        hasher.update(&buf[..n]);
+    }
+}
+
+pub(super) async fn list_documents(
+    State(s): State<AppState>,
+    id: UserIdentity,
+    Query(q): Query<DocumentQuery>,
+) -> AppResult {
+    let (_, dir, rel) = resolve_storage_path(&s.config, &id, q.storage, &q.path)
+        .await
+        .map_err(AppError::not_found)?;
+    if !tokio::fs::metadata(&dir)
+        .await
+        .map_err(AppError::not_found)?
+        .is_dir()
+    {
+        return Err(AppError::bad("document path is not a directory"));
+    }
+    let mut rd = tokio::fs::read_dir(&dir)
+        .await
+        .map_err(|e| AppError::new(StatusCode::FORBIDDEN, e.to_string()))?;
+    let mut entries = Vec::new();
+    while let Some(e) = rd.next_entry().await.map_err(AppError::internal)? {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(m) = tokio::fs::symlink_metadata(e.path()).await else {
+            continue;
+        };
+        if m.file_type().is_symlink() || (!m.is_dir() && !m.is_file()) {
+            continue;
+        }
+        entries.push(DocumentEntry {
+            path: path_for_api(&rel.join(&name)),
+            supported: m.is_file() && Format::from_path(&e.path()).is_ok(),
+            size: m.is_file().then_some(m.len()),
+            kind: if m.is_dir() {
+                DocumentKind::Directory
+            } else {
+                DocumentKind::File
+            },
+            name,
+        });
+    }
+    entries.sort_by(|a, b| {
+        (a.kind != DocumentKind::Directory, a.name.to_lowercase())
+            .cmp(&(b.kind != DocumentKind::Directory, b.name.to_lowercase()))
+    });
+    let parent = rel
+        .parent()
+        .map(path_for_api)
+        .filter(|_| !rel.as_os_str().is_empty());
+    Ok(Json(DocumentListing {
+        path: path_for_api(&rel),
+        parent,
+        entries,
+    })
+    .into_response())
+}
+
+pub(super) async fn create_document_directory(
+    State(s): State<AppState>,
+    id: UserIdentity,
+    Json(r): Json<CreateDirectoryRequest>,
+) -> AppResult {
+    let rel = normalize_relative_path(&r.path)
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| AppError::bad("folder name is required"))?;
+    let name = rel
+        .file_name()
+        .ok_or_else(|| AppError::bad("invalid folder name"))?;
+    let parent_rel = rel.parent().unwrap_or_else(|| FsPath::new(""));
+    let (root, parent, _) =
+        resolve_storage_path(&s.config, &id, r.storage, &path_for_api(parent_rel))
+            .await
+            .map_err(AppError::not_found)?;
+    let dest = parent.join(name);
+    match tokio::fs::create_dir(&dest).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(AppError::conflict("folder already exists"))
+        }
+        Err(e) => return Err(AppError::internal(e)),
+    }
+    if !tokio::fs::canonicalize(&dest)
+        .await
+        .is_ok_and(|p| p.starts_with(&root))
+    {
+        let _ = tokio::fs::remove_dir(&dest).await;
+        return Err(AppError::bad("folder escapes the user directory"));
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "path": path_for_api(&rel) })),
+    )
+        .into_response())
 }

@@ -1,94 +1,87 @@
 <script setup lang="ts">
-import { watch } from "vue";
-import {
-  DialogRoot,
-  DialogPortal,
-  DialogOverlay,
-  DialogContent,
-  DialogTitle,
-  DialogDescription,
-  DialogClose,
-} from "reka-ui";
-import AppButton from "./AppButton.vue";
+import { nextTick, ref, watch } from "vue";
+
 const props = defineProps<{
   open: boolean;
   id: string;
   title: string;
-  description?: string;
   busy?: boolean;
 }>();
-const emit = defineEmits<{ "update:open": [value: boolean] }>();
-let returnFocus: HTMLElement | null = null;
+const emit = defineEmits<{ "update:open": [v: boolean] }>();
+const el = ref<HTMLDialogElement>();
+let ret: HTMLElement | null = null;
+
 watch(
   () => props.open,
-  (value) => {
-    if (value) returnFocus = document.activeElement as HTMLElement;
+  async (open, prev) => {
+    if (open) {
+      ret = document.activeElement as HTMLElement | null;
+      await nextTick();
+      if (el.value && !el.value.open) el.value.showModal();
+    } else if (prev) {
+      await nextTick();
+      [
+        ret,
+        ...document.querySelectorAll<HTMLElement>(
+          "#refresh-jobs,#models-open,#target-language",
+        ),
+      ]
+        .find(
+          (c) =>
+            c?.isConnected &&
+            c.getClientRects().length &&
+            !c.matches(":disabled") &&
+            !c.closest("[inert]"),
+        )
+        ?.focus();
+    }
   },
-  { flush: "sync" },
+  { flush: "sync", immediate: true },
 );
-function restore(event: Event) {
-  event.preventDefault();
-  const candidates = [
-    returnFocus,
-    ...document.querySelectorAll<HTMLElement>(
-      "#refresh-jobs,#models-open,#target-language",
+
+const close = () => !props.busy && emit("update:open", false);
+
+function onKeydown(e: KeyboardEvent) {
+  if (e.key !== "Tab" || !el.value) return;
+  const list = [
+    ...el.value.querySelectorAll<HTMLElement>(
+      'a[href],button:not(:disabled),input:not(:disabled),select:not(:disabled),summary,[tabindex]:not([tabindex="-1"])',
     ),
-  ];
-  candidates
-    .find(
-      (element) =>
-        element?.isConnected &&
-        element.getClientRects().length &&
-        !element.matches(":disabled") &&
-        !element.closest("[inert]"),
-    )
-    ?.focus();
+  ].filter((n) => n.getClientRects().length && !n.closest("[inert]"));
+  if (!list.length) return;
+  if (e.shiftKey && document.activeElement === list[0]) {
+    e.preventDefault();
+    list.at(-1)!.focus();
+  } else if (!e.shiftKey && document.activeElement === list.at(-1)) {
+    e.preventDefault();
+    list[0]!.focus();
+  }
 }
 </script>
 <template>
-  <DialogRoot
-    :open="open"
-    @update:open="
-      (value) => {
-        if (!busy) emit('update:open', value);
-      }
-    "
+  <dialog
+    v-if="open"
+    :id="id"
+    ref="el"
+    class="app-dialog"
+    :aria-labelledby="`${id}-title`"
+    @cancel.prevent="close"
+    @keydown="onKeydown"
   >
-    <DialogPortal
-      ><DialogOverlay class="dialog-overlay" />
-      <DialogContent
-        :id="id"
-        class="app-dialog"
-        v-bind="description ? {} : { 'aria-describedby': undefined }"
-        @close-auto-focus="restore"
-        @escape-key-down="
-          (event) => {
-            if (busy) event.preventDefault();
-          }
-        "
-        @interact-outside="(event) => event.preventDefault()"
+    <header class="dialog-header row between">
+      <h2 :id="`${id}-title`">{{ title }}</h2>
+      <button
+        class="ghost"
+        :disabled="busy"
+        :aria-label="`关闭${title}`"
+        @click="close"
       >
-        <header class="dialog-header">
-          <DialogTitle>{{ title }}</DialogTitle
-          ><DialogClose as-child
-            ><AppButton
-              variant="ghost"
-              :disabled="busy"
-              :aria-label="`关闭${title}`"
-              >×</AppButton
-            ></DialogClose
-          >
-        </header>
-        <div class="dialog-body">
-          <DialogDescription v-if="description" class="helper-text">{{
-            description
-          }}</DialogDescription
-          ><slot />
-        </div>
-        <footer v-if="$slots.footer" class="dialog-footer">
-          <slot name="footer" />
-        </footer>
-      </DialogContent>
-    </DialogPortal>
-  </DialogRoot>
+        ×
+      </button>
+    </header>
+    <div class="dialog-body stack"><slot /></div>
+    <footer v-if="$slots.footer" class="dialog-footer row wrap end">
+      <slot name="footer" />
+    </footer>
+  </dialog>
 </template>

@@ -6,10 +6,6 @@ const paths: Record<string, string> = {
   model: "m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Zm0 9 8-4.5M12 12 4 7.5M12 12v9",
   upload: "M12 16V3m-5 5 5-5 5 5M4 15v5a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-5",
   file: "M14 2H5v20h14V7l-5-5Zm0 0v6h5M8 13h8M8 17h6",
-  folder: "M3 6h6l2 2h10v12H3V6Z",
-  arrow: "M4 12h16m-6-6 6 6-6 6",
-  close: "m6 6 12 12M6 18 18 6",
-  check: "m5 12 4 4L19 6",
 };
 </script>
 <template>

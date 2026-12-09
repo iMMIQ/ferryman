@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { Job } from "../lib/types";
 import { phase, retryable, terminal } from "../lib/format";
-import AppButton from "./ui/AppButton.vue";
+
 defineProps<{ job: Job; pending?: boolean; detail?: boolean }>();
 defineEmits<{ action: [action: "retry" | "cancel" | "delete"]; details: [] }>();
 </script>
@@ -11,44 +11,49 @@ defineEmits<{ action: [action: "retry" | "cancel" | "delete"]; details: [] }>();
       v-if="job.status === 'completed' || job.result_available"
       class="button ghost download-action"
       :href="`/api/jobs/${job.id}/result`"
-      >{{ phase(job) === "partial" ? "下载部分" : "下载结果" }}</a
     >
-    <AppButton
+      {{ phase(job) === "partial" ? "下载部分" : "下载结果" }}
+    </a>
+    <button
       v-if="retryable(job)"
-      variant="ghost"
+      class="ghost"
       data-action="retry"
-      :busy="pending"
+      :disabled="pending"
       @click="$emit('action', 'retry')"
-      >{{
+    >
+      {{
         job.status === "completed"
           ? "补译"
           : job.status === "cancelled"
             ? "继续"
             : "重试"
-      }}</AppButton
-    >
-    <AppButton
+      }}
+    </button>
+    <button
       v-if="!terminal(job) && job.status !== 'writing'"
-      variant="ghost"
+      class="ghost"
       data-action="cancel"
-      :busy="pending"
+      :disabled="pending"
       @click="$emit('action', 'cancel')"
-      >取消</AppButton
     >
-    <AppButton
+      取消
+    </button>
+    <button
       v-if="detail && terminal(job)"
-      variant="danger"
+      class="danger"
       data-action="delete"
-      :busy="pending"
+      :disabled="pending"
       @click="$emit('action', 'delete')"
-      >删除记录</AppButton
     >
-    <AppButton
+      删除记录
+    </button>
+    <button
       v-if="!detail"
-      variant="ghost"
+      class="ghost"
       data-action="details"
       @click="$emit('details')"
-      >查看详情</AppButton
     >
+      查看详情
+    </button>
   </div>
 </template>

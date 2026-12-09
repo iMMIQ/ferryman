@@ -6,14 +6,16 @@ import JobsPanel from "./components/JobsPanel.vue";
 import SubmissionPanel from "./components/SubmissionPanel.vue";
 import ModelsPanel from "./components/ModelsPanel.vue";
 import AppIcon from "./components/ui/AppIcon.vue";
-const jobs = useJobs(),
-  models = useModels(),
-  workspace = ref<"create" | "jobs">("create");
+
+const jobs = useJobs();
+const models = useModels();
+const workspace = ref<"create" | "jobs">("create");
 const submission = ref<InstanceType<typeof SubmissionPanel>>();
 const modelPanel = ref<InstanceType<typeof ModelsPanel>>();
 const heading = ref<HTMLElement>();
 const submitted = ref("");
 const createdIds = ref<string[]>([]);
+
 const connection = computed(() =>
   !models.loaded.value
     ? "连接中"
@@ -21,6 +23,7 @@ const connection = computed(() =>
       ? "连接中断"
       : `${models.models.value.filter((m) => m.available).length} 个可选模型`,
 );
+
 async function navigate(view: "create" | "jobs") {
   workspace.value = view;
   await nextTick();
@@ -37,26 +40,17 @@ async function create() {
   await navigate("create");
   submission.value?.chooseFile();
 }
-async function browse() {
-  await jobs.first();
-  await navigate("jobs");
-}
-function activateView(element: Element) {
-  (element as HTMLElement).inert = false;
-}
-function deactivateView(element: Element) {
-  (element as HTMLElement).inert = true;
-}
+const setInert = (v: boolean) => (el: Element) => {
+  (el as HTMLElement).inert = v;
+};
 </script>
 <template>
   <div class="app" :data-workspace="workspace">
     <a class="skip-link" href="#workspace-title">跳至工作区</a>
     <aside class="app-sidebar">
-      <div class="brand-block">
+      <div class="brand-block row">
         <span class="brand-mark" aria-hidden="true">F</span>
-        <div>
-          <strong>Ferryman</strong>
-        </div>
+        <strong>Ferryman</strong>
       </div>
       <nav class="workspace-tabs" aria-label="工作区">
         <button
@@ -71,8 +65,8 @@ function deactivateView(element: Element) {
           :aria-pressed="workspace === 'jobs'"
           @click="navigate('jobs')"
         >
-          <AppIcon name="tasks" /><span>翻译任务</span
-          ><span
+          <AppIcon name="tasks" /><span>翻译任务</span>
+          <span
             v-if="jobs.state.active"
             id="active-job-count"
             class="nav-count"
@@ -89,33 +83,31 @@ function deactivateView(element: Element) {
           <AppIcon name="model" /><span>模型与 API</span>
         </button>
       </nav>
-      <div class="sidebar-connection">
+      <div class="sidebar-connection row">
         <span
           class="status-dot"
           :class="models.connected.value ? 'ready' : 'neutral'"
-        ></span
-        ><span id="runtime-label">{{ connection }}</span>
+        ></span>
+        <span id="runtime-label">{{ connection }}</span>
       </div>
     </aside>
     <div class="app-main">
-      <div class="mobile-brand">
-        <span class="brand-mark" aria-hidden="true">F</span
-        ><strong>Ferryman</strong
-        ><span class="connection-chip">{{ connection }}</span>
+      <div class="mobile-brand row">
+        <span class="brand-mark" aria-hidden="true">F</span>
+        <strong>Ferryman</strong>
+        <span class="connection-chip">{{ connection }}</span>
       </div>
       <header class="page-heading">
-        <div>
-          <h1 id="workspace-title" ref="heading" tabindex="-1">
-            {{ workspace === "create" ? "新建翻译" : "翻译任务" }}
-          </h1>
-        </div>
+        <h1 id="workspace-title" ref="heading" tabindex="-1">
+          {{ workspace === "create" ? "新建翻译" : "翻译任务" }}
+        </h1>
       </header>
       <main class="workspace">
         <Transition
           name="workspace"
-          @before-enter="activateView"
-          @before-leave="deactivateView"
-          @leave-cancelled="activateView"
+          @before-enter="setInert(false)"
+          @before-leave="setInert(true)"
+          @leave-cancelled="setInert(false)"
         >
           <SubmissionPanel
             v-show="workspace === 'create'"
@@ -127,9 +119,9 @@ function deactivateView(element: Element) {
         </Transition>
         <Transition
           name="workspace"
-          @before-enter="activateView"
-          @before-leave="deactivateView"
-          @leave-cancelled="activateView"
+          @before-enter="setInert(false)"
+          @before-leave="setInert(true)"
+          @leave-cancelled="setInert(false)"
         >
           <div v-show="workspace === 'jobs'" class="jobs-workspace">
             <p
@@ -143,7 +135,6 @@ function deactivateView(element: Element) {
               :store="jobs"
               :created-ids="createdIds"
               @create="create"
-              @browse="browse"
             />
           </div>
         </Transition>

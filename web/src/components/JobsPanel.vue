@@ -1,58 +1,82 @@
 <script setup lang="ts">
-import { computed, ref, onBeforeUpdate, onUpdated } from "vue";
-import { useQuery } from "@tanstack/vue-query";
-import { api } from "../lib/api";
+import {
+  computed,
+  ref,
+  watch,
+  onBeforeUpdate,
+  onUpdated,
+  onUnmounted,
+} from "vue";
+import { api, isCancelled } from "../lib/api";
 import type { JobsStore } from "../composables/useJobs";
 import type { Job } from "../lib/types";
 import {
   phases,
+  phase,
   pathLabel,
   time,
   statusLabel,
   errorText,
   terminal,
 } from "../lib/format";
-import AppButton from "./ui/AppButton.vue";
-import AppNotice from "./ui/AppNotice.vue";
 import AppDialog from "./ui/AppDialog.vue";
-import EmptyState from "./ui/EmptyState.vue";
-import StatusBadge from "./ui/StatusBadge.vue";
 import JobActions from "./JobActions.vue";
-import JobProgress from "./JobProgress.vue";
-const props = defineProps<{
-  store: JobsStore;
-  compact?: boolean;
-  createdIds?: string[];
-}>();
-const visibleJobs = computed(() =>
-  props.compact ? props.store.state.recent : props.store.state.jobs,
-);
-const loaded = computed(() =>
-  props.compact ? props.store.state.recentLoaded : props.store.state.loaded,
-);
-const error = computed(() =>
-  props.compact ? props.store.state.recentError : props.store.state.error,
-);
-defineEmits<{ create: []; browse: [] }>();
-const s = props.store.state,
-  detailId = ref<string | null>(null),
-  deleting = ref(false);
-const detail = useQuery({
-  queryKey: computed(() => ["jobs", "detail", detailId.value]),
-  enabled: computed(() => !!detailId.value),
-  queryFn: ({ signal, queryKey }) =>
-    api<Job>(`/api/jobs/${queryKey[2]}`, { signal }),
-  refetchInterval: (query) =>
-    query.state.data && terminal(query.state.data) ? false : 2500,
+
+const props = defineProps<{ store: JobsStore; createdIds?: string[] }>();
+defineEmits<{ create: [] }>();
+
+const s = props.store.state;
+const detailId = ref<string | null>(null);
+const detailData = ref<Job | null>(null);
+const detailError = ref("");
+const deleting = ref(false);
+let ctrl: AbortController | null = null;
+let timer: ReturnType<typeof setTimeout> | null = null;
+
+function stop() {
+  ctrl?.abort();
+  ctrl = null;
+  if (timer) clearTimeout(timer);
+  timer = null;
+}
+
+async function fetchDetail(id: string) {
+  stop();
+  const c = (ctrl = new AbortController());
+  try {
+    const d = await api<Job>(`/api/jobs/${id}`, { signal: c.signal });
+    if (c !== ctrl) return;
+    detailData.value = d;
+    detailError.value = "";
+    if (!terminal(d)) timer = setTimeout(() => void fetchDetail(id), 2500);
+  } catch (e) {
+    if (!isCancelled(e) && c === ctrl) {
+      detailError.value = errorText(e);
+      timer = setTimeout(() => void fetchDetail(id), 2500);
+    }
+  }
+}
+
+watch(detailId, (id) => {
+  detailData.value = null;
+  detailError.value = "";
+  if (id) void fetchDetail(id);
+  else stop();
 });
-const job = computed(() =>
-  detailId.value ? (detail.data.value ?? s.byId[detailId.value]) : undefined,
+watch(
+  () => (detailId.value ? s.byId[detailId.value] : undefined),
+  (live) => live && (detailData.value = live),
 );
-let priorFocus: HTMLElement | null = null,
-  focusedRow: Element | null = null;
+onUnmounted(stop);
+
+const job = computed(() =>
+  detailId.value ? (detailData.value ?? s.byId[detailId.value]) : undefined,
+);
+let priorFocus: HTMLElement | null = null;
+let focusedRow: Element | null = null;
 onBeforeUpdate(() => {
   priorFocus = document.activeElement as HTMLElement;
-  focusedRow = priorFocus?.closest("tr[data-id],.job-card");
+  focusedRow = priorFocus?.closest("tr[data-id]");
 });
 onUpdated(() => {
   if (
@@ -60,63 +84,62 @@ onUpdated(() => {
     priorFocus &&
     (!priorFocus.isConnected || !priorFocus.getClientRects().length)
   ) {
-    const fallback = Array.from(
-      document.querySelectorAll<HTMLElement>(".file-title,#refresh-jobs"),
-    ).find((el) => el.getClientRects().length);
-    fallback?.focus({ preventScroll: true });
+    [...document.querySelectorAll<HTMLElement>(".file-title,#refresh-jobs")]
+      .find((el) => el.getClientRects().length)
+      ?.focus({ preventScroll: true });
   }
 });
-const fields = computed(() =>
-  job.value
+
+const fields = computed(() => {
+  const j = job.value;
+  return j
     ? {
-        文件名: job.value.filename,
-        状态: statusLabel(job.value),
-        模型: job.value.model?.name || "未配置模型",
-        目标语言: job.value.target,
-        输出方式: job.value.mode === "replace" ? "仅译文" : "双语对照",
+        文件名: j.filename,
+        状态: statusLabel(j),
+        模型: j.model?.name || "未配置模型",
+        目标语言: j.target,
+        输出方式: j.mode === "replace" ? "仅译文" : "双语对照",
         来源:
-          job.value.source_path != null
-            ? pathLabel(
-                job.value.source_storage || "documents",
-                job.value.source_path,
-              )
+          j.source_path != null
+            ? pathLabel(j.source_storage || "documents", j.source_path)
             : "上传文件",
         保存位置:
-          job.value.save_path != null
-            ? pathLabel(
-                job.value.save_storage || "documents",
-                job.value.save_path,
-              )
+          j.save_path != null
+            ? pathLabel(j.save_storage || "documents", j.save_path)
             : "任务内保存 · 完成后下载",
-        创建时间: time(job.value.created_at),
-        进度: `已译 ${job.value.translated}/${job.value.total} · 已处理 ${job.value.completed} · 未译 ${job.value.failed_segments}`,
-        诊断: job.value.error || "—",
+        创建时间: time(j.created_at),
+        进度: `已译 ${j.translated}/${j.total} · 已处理 ${j.completed} · 未译 ${j.failed_segments}`,
+        诊断: j.error || "—",
       }
-    : {},
-);
-function details(item: Job) {
-  detailId.value = item.id;
+    : {};
+});
+
+const ratio = (j: Job) =>
+  Math.max(0, Math.min(1, j.translated / (j.total || 1)));
+const progressText = (j: Job) =>
+  j.total > 0
+    ? `已译 ${j.translated}/${j.total} 段 · ${Math.min(100, Math.round((j.translated / j.total) * 100))}%`
+    : j.status === "queued"
+      ? "等待调度"
+      : "准备中";
+const details = (j: Job) => {
+  detailId.value = j.id;
   deleting.value = false;
-}
-function retireRow(element: Element) {
-  const focused = element.contains(document.activeElement);
-  element.setAttribute("inert", "");
+};
+
+function retireRow(el: Element) {
+  const focused = el.contains(document.activeElement);
+  el.setAttribute("inert", "");
   if (focused) {
-    const fallback = [
-      ...document.querySelectorAll<HTMLElement>(".file-title,#refresh-jobs"),
-    ].find(
-      (candidate) =>
-        !element.contains(candidate) && candidate.getClientRects().length,
-    );
-    fallback?.focus({ preventScroll: true });
+    [...document.querySelectorAll<HTMLElement>(".file-title,#refresh-jobs")]
+      .find((c) => !el.contains(c) && c.getClientRects().length)
+      ?.focus({ preventScroll: true });
   }
 }
-async function action(item: Job, action: "retry" | "cancel" | "delete") {
-  if (action === "delete") {
-    deleting.value = true;
-    return;
-  }
-  await props.store.act(item.id, action);
+async function action(j: Job, act: "retry" | "cancel" | "delete") {
+  if (act === "delete") return void (deleting.value = true);
+  await props.store.act(j.id, act);
+  if (detailId.value === j.id) void fetchDetail(j.id);
 }
 async function remove() {
   if (job.value && (await props.store.act(job.value.id, "delete")))
@@ -124,32 +147,25 @@ async function remove() {
 }
 </script>
 <template>
-  <section
-    class="jobs-section"
-    :class="{ compact }"
-    aria-labelledby="jobs-title"
-  >
-    <div class="section-heading">
+  <section class="jobs-section stack" aria-labelledby="jobs-title">
+    <div class="row between">
       <div>
         <h2 id="jobs-title" class="visually-hidden">翻译记录</h2>
-        <span v-if="!compact" id="jobs-count">{{
+        <span id="jobs-count" class="muted">{{
           s.loaded ? `${s.total} 项` : ""
         }}</span>
       </div>
-      <AppButton v-if="compact" variant="ghost" @click="$emit('browse')"
-        >查看全部</AppButton
-      >
-      <AppButton
-        v-else
+      <button
         id="refresh-jobs"
-        :busy="s.loading"
+        :disabled="s.loading"
+        :aria-busy="s.loading || undefined"
         aria-label="刷新任务"
         @click="store.refresh"
-        >↻</AppButton
       >
+        ↻
+      </button>
     </div>
     <div
-      v-if="!compact"
       id="job-status-filter"
       class="filter-bar"
       role="group"
@@ -165,12 +181,11 @@ async function remove() {
         {{ p.label }}
       </button>
     </div>
-    <AppNotice id="jobs-error" :message="error"
-      ><AppButton id="retry-jobs" @click="store.refresh"
-        >重试</AppButton
-      ></AppNotice
-    >
-    <div v-if="visibleJobs.length && !compact" class="table-shell desktop-jobs">
+    <div v-if="s.error" id="jobs-error" class="notice error" role="alert">
+      <span>{{ s.error }}</span
+      ><button id="retry-jobs" @click="store.refresh">重试</button>
+    </div>
+    <div v-if="s.jobs.length" class="table-shell card">
       <table>
         <thead>
           <tr>
@@ -182,40 +197,66 @@ async function remove() {
           </tr>
         </thead>
         <TransitionGroup
-          tag="tbody"
           id="jobs-body"
-          name="task-list"
+          tag="tbody"
+          name="list"
           @before-leave="retireRow"
         >
           <tr
-            v-for="item in visibleJobs"
+            v-for="item in s.jobs"
             :key="item.id"
             :data-id="item.id"
             :class="{ 'new-job': createdIds?.includes(item.id) }"
           >
             <td>
               <button
-                class="file-title"
+                class="file-title plain"
                 :title="item.filename"
                 @click="details(item)"
               >
-                {{ item.filename }}</button
-              ><span class="file-meta"
+                {{ item.filename }}
+              </button>
+              <span class="muted"
                 >{{ item.target }} ·
                 {{ item.mode === "replace" ? "仅译文" : "双语对照" }}</span
               >
+              <p v-if="item.error" class="job-error-summary">
+                {{ item.error }}
+              </p>
               <p v-if="item.failed_segments" class="job-warning">
                 {{ item.failed_segments }} 段未译
               </p>
-              <AppNotice :message="s.errors[item.id]" />
+              <div v-if="s.errors[item.id]" class="notice error" role="alert">
+                <span>{{ s.errors[item.id] }}</span>
+              </div>
             </td>
+            <td class="muted">{{ item.model?.name || "未配置模型" }}</td>
             <td>
-              <span class="model-chip">{{
-                item.model?.name || "未配置模型"
+              <span class="status-chip" role="status" :class="phase(item)">{{
+                statusLabel(item)
               }}</span>
             </td>
-            <td><StatusBadge :job="item" /></td>
-            <td><JobProgress :job="item" /></td>
+            <td>
+              <div class="stack">
+                <div
+                  class="job-progress-track"
+                  role="progressbar"
+                  :class="phase(item)"
+                  :aria-valuenow="item.total > 0 ? item.translated : undefined"
+                  aria-valuemin="0"
+                  :aria-valuemax="item.total || 1"
+                  :aria-label="`${item.filename} 翻译进度`"
+                >
+                  <span
+                    class="job-progress-fill"
+                    :style="{ transform: `scaleX(${ratio(item)})` }"
+                  ></span>
+                </div>
+                <span class="progress-label muted">{{
+                  progressText(item)
+                }}</span>
+              </div>
+            </td>
             <td>
               <JobActions
                 :job="item"
@@ -228,69 +269,41 @@ async function remove() {
         </TransitionGroup>
       </table>
     </div>
-    <TransitionGroup
-      tag="div"
-      class="mobile-jobs"
-      name="task-list"
-      @before-leave="retireRow"
-    >
-      <article
-        v-for="item in visibleJobs"
-        :key="item.id"
-        class="job-card"
-        :data-id="item.id"
-        :class="{ 'new-job': createdIds?.includes(item.id) }"
-      >
-        <button class="file-title" @click="details(item)">
-          {{ item.filename }}
-        </button>
-        <div class="card-meta">
-          <span>{{ item.target }} · {{ item.model?.name || "未配置模型" }}</span
-          ><StatusBadge :job="item" />
-        </div>
-        <p v-if="item.error" class="job-error-summary">{{ item.error }}</p>
-        <p v-if="item.failed_segments" class="job-warning">
-          {{ item.failed_segments }} 段未译
-        </p>
-        <JobProgress :job="item" /><AppNotice
-          :message="s.errors[item.id]"
-        /><JobActions
-          :job="item"
-          :pending="s.pending[item.id]"
-          @action="action(item, $event)"
-          @details="details(item)"
-        />
-      </article>
-    </TransitionGroup>
-    <EmptyState
-      v-if="!visibleJobs.length && !error"
+    <div
+      v-if="!s.jobs.length && !s.error"
       id="empty-state"
-      :title="loaded ? '暂无任务' : '正在加载任务…'"
-      ><AppButton
-        v-if="loaded"
-        id="empty-create"
-        variant="primary"
-        @click="$emit('create')"
-        >选择文档开始翻译</AppButton
-      ></EmptyState
+      class="empty-state card"
     >
+      <strong>{{ s.loaded ? "暂无任务" : "正在加载任务…" }}</strong>
+      <button
+        v-if="s.loaded"
+        id="empty-create"
+        class="primary"
+        @click="$emit('create')"
+      >
+        选择文档开始翻译
+      </button>
+    </div>
     <nav
-      v-if="!compact && (s.cursors.length > 1 || s.next)"
-      class="jobs-pagination"
+      v-if="s.cursors.length > 1 || s.next"
+      class="jobs-pagination row end"
       aria-label="翻译记录分页"
     >
-      <AppButton
+      <button
         id="jobs-previous"
         :disabled="s.cursors.length === 1 || s.loading"
         @click="store.previousPage"
-        >上一页</AppButton
-      ><span>第 {{ s.cursors.length }} 页</span
-      ><AppButton
+      >
+        上一页
+      </button>
+      <span class="muted">第 {{ s.cursors.length }} 页</span>
+      <button
         id="jobs-next"
         :disabled="!s.next || s.loading"
         @click="store.next"
-        >下一页</AppButton
       >
+        下一页
+      </button>
     </nav>
     <AppDialog
       id="job-detail-dialog"
@@ -299,23 +312,25 @@ async function remove() {
       @update:open="detailId = null"
     >
       <dl id="job-detail-content" class="detail-fields">
-        <template v-for="(value, key) in fields" :key="key"
-          ><dt>{{ key }}</dt>
-          <dd>{{ value }}</dd></template
+        <template v-for="(v, k) in fields" :key="k"
+          ><dt>{{ k }}</dt>
+          <dd>{{ v }}</dd></template
         >
       </dl>
-      <AppNotice
+      <div
+        v-if="(job && s.errors[job.id]) || detailError"
         id="job-detail-error"
-        :message="
-          (job && s.errors[job.id]) ||
-          (detail.error.value ? errorText(detail.error.value) : '')
-        "
-      />
+        class="notice error"
+        role="alert"
+      >
+        <span>{{ (job && s.errors[job.id]) || detailError }}</span>
+      </div>
       <div v-if="deleting && job && terminal(job)" class="notice error">
-        <span>删除这条记录及任务内文件？保存到文稿或网盘的结果不会删除。</span
-        ><AppButton variant="danger" :busy="s.pending[job.id]" @click="remove"
-          >确认删除</AppButton
-        ><AppButton @click="deleting = false">保留记录</AppButton>
+        <span>删除这条记录及任务内文件？保存到文稿或网盘的结果不会删除。</span>
+        <button class="danger" :disabled="s.pending[job.id]" @click="remove">
+          确认删除
+        </button>
+        <button @click="deleting = false">保留记录</button>
       </div>
       <template #footer
         ><JobActions

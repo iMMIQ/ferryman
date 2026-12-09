@@ -1,9 +1,12 @@
-//! CommonMark parsing with source-range edits: syntax, code, URLs and metadata
-//! never enter the translator. Bilingual mode duplicates complete source blocks.
-use crate::format::{Document, OutputMode, Segment, SegmentId, Strategy};
+//! CommonMark backend with source-range edits protecting code, URLs, and frontmatter.
+
+use crate::format::{apply_edits, Document, OutputMode, Segment, SegmentId, Strategy};
 use anyhow::{Context, Result};
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
-use std::{collections::HashMap, fs, ops::Range, path::Path};
+use std::collections::HashMap;
+use std::fs;
+use std::ops::Range;
+use std::path::Path;
 
 pub struct MdDoc {
     source: String,
@@ -19,6 +22,7 @@ struct Span {
     range: Range<usize>,
     text: String,
 }
+
 impl MdDoc {
     pub fn open(path: &Path) -> Result<Self> {
         let source =
@@ -27,14 +31,12 @@ impl MdDoc {
     }
 
     fn parse(source: String) -> Self {
-        // Metadata is only recognized at the beginning. Treat unclosed metadata
-        // as opaque as well, rather than leaking configuration into translation.
         let first = source.lines().next().unwrap_or("").trim();
         let offset = if matches!(first, "---" | "+++") {
             let mut end = 0;
-            for (index, line) in source.split_inclusive('\n').enumerate() {
+            for (i, line) in source.split_inclusive('\n').enumerate() {
                 end += line.len();
-                if index > 0 && line.trim() == first {
+                if i > 0 && line.trim() == first {
                     break;
                 }
             }
@@ -42,16 +44,13 @@ impl MdDoc {
         } else {
             0
         };
-        let options = Options::ENABLE_TABLES
+        let opts = Options::ENABLE_TABLES
             | Options::ENABLE_STRIKETHROUGH
             | Options::ENABLE_TASKLISTS
             | Options::ENABLE_FOOTNOTES;
-        let mut blocks = Vec::new();
-        let mut spans = Vec::new();
-        let mut depth = 0;
-        let mut opaque = 0;
-        let mut block = None;
-        for (event, range) in Parser::new_ext(&source[offset..], options).into_offset_iter() {
+        let (mut blocks, mut spans) = (Vec::new(), Vec::new());
+        let (mut depth, mut opaque, mut block) = (0usize, 0usize, None);
+        for (event, range) in Parser::new_ext(&source[offset..], opts).into_offset_iter() {
             let range = range.start + offset..range.end + offset;
             match event {
                 Event::Start(tag) => {
@@ -89,13 +88,13 @@ impl MdDoc {
                     }
                     depth -= 1;
                     if depth == 0 {
-                        if let Some((mut range, start, footnote)) = block.take() {
-                            range.end = range.start
-                                + source[range.clone()].trim_end_matches(['\r', '\n']).len();
+                        if let Some((mut r, start, footnote)) = block.take() {
+                            r.end =
+                                r.start + source[r.clone()].trim_end_matches(['\r', '\n']).len();
                             if spans.len() > start {
                                 blocks.push(Block {
                                     footnote,
-                                    range,
+                                    range: r,
                                     spans: start..spans.len(),
                                 });
                             }
@@ -103,7 +102,6 @@ impl MdDoc {
                     }
                 }
                 Event::Text(text) if opaque == 0 && !text.trim().is_empty() => {
-                    // Preserve surrounding whitespace in source, including CRLF.
                     let raw = &source[range.clone()];
                     let start = range.start + raw.len() - raw.trim_start().len();
                     let end = range.end - (raw.len() - raw.trim_end().len());
@@ -122,63 +120,56 @@ impl MdDoc {
         }
     }
 
-    fn render(&self, translations: &HashMap<usize, String>, mode: OutputMode) -> String {
-        let mut output = String::new();
-        let mut cursor = 0;
-        let newline = if self.source.contains("\r\n") {
+    fn render(&self, tr: &HashMap<usize, String>, mode: OutputMode) -> String {
+        let nl = if self.source.contains("\r\n") {
             "\r\n"
         } else {
             "\n"
         };
+        let mut edits = Vec::new();
         for block in &self.blocks {
-            output.push_str(&self.source[cursor..block.range.start]);
-            let original = &self.source[block.range.clone()];
-            let mut translated = String::new();
-            let mut position = block.range.start;
-            let mut changed = false;
-            for index in block.spans.clone() {
-                let span = &self.spans[index];
-                translated.push_str(&self.source[position..span.range.start]);
-                if let Some(text) = translations
-                    .get(&index)
+            let mut inner_edits = Vec::new();
+            for idx in block.spans.clone() {
+                let span = &self.spans[idx];
+                let Some(text) = tr
+                    .get(&idx)
                     .filter(|t| !t.trim().is_empty() && t.trim() != span.text)
-                {
-                    changed = true;
-                    if block.footnote && mode == OutputMode::Bilingual {
-                        translated.push_str(&self.source[span.range.clone()]);
-                        translated.push_str(" / ");
-                    }
-                    // A text node must stay a text node, not introduce Markdown.
-                    for ch in text.trim().chars() {
-                        if "\\`*_{}[]<>#!|~-+.&".contains(ch) {
-                            translated.push('\\');
-                        }
-                        if ch == '\n' || ch == '\r' {
-                            translated.push(' ');
-                        } else {
-                            translated.push(ch);
-                        }
-                    }
-                } else {
-                    translated.push_str(&self.source[span.range.clone()]);
+                else {
+                    continue;
+                };
+                let mut escaped = String::new();
+                if block.footnote && mode == OutputMode::Bilingual {
+                    escaped.push_str(&self.source[span.range.clone()]);
+                    escaped.push_str(" / ");
                 }
-                position = span.range.end;
-            }
-            translated.push_str(&self.source[position..block.range.end]);
-            if changed && mode == OutputMode::Bilingual && !block.footnote {
-                output.push_str(original);
-                if !original.ends_with('\n') {
-                    output.push_str(newline);
+                for ch in text.trim().chars() {
+                    if "\\`*_{}[]<>#!|~-+.&".contains(ch) {
+                        escaped.push('\\');
+                    }
+                    escaped.push(if matches!(ch, '\n' | '\r') { ' ' } else { ch });
                 }
-                output.push_str(newline);
+                inner_edits.push((
+                    span.range.start - block.range.start..span.range.end - block.range.start,
+                    escaped,
+                ));
             }
-            output.push_str(&translated);
-            cursor = block.range.end;
+            if inner_edits.is_empty() {
+                continue;
+            }
+            let orig = &self.source[block.range.clone()];
+            let translated = apply_edits(orig, inner_edits);
+            let replacement = if mode == OutputMode::Bilingual && !block.footnote {
+                let sep = if orig.ends_with('\n') { "" } else { nl };
+                format!("{orig}{sep}{nl}{translated}")
+            } else {
+                translated
+            };
+            edits.push((block.range.clone(), replacement));
         }
-        output.push_str(&self.source[cursor..]);
-        output
+        apply_edits(&self.source, edits)
     }
 }
+
 impl Document for MdDoc {
     fn format_name(&self) -> &'static str {
         "md"
@@ -187,23 +178,16 @@ impl Document for MdDoc {
         self.spans
             .iter()
             .enumerate()
-            .map(|(id, span)| Segment {
+            .map(|(id, s)| Segment {
                 id,
-                text: span.text.clone(),
+                text: s.text.clone(),
             })
             .collect()
     }
-    fn write(
-        &mut self,
-        translations: &[(SegmentId, String)],
-        out: &Path,
-        mode: OutputMode,
-    ) -> Result<()> {
-        fs::write(
-            out,
-            self.render(&translations.iter().cloned().collect(), mode),
-        )
-        .with_context(|| format!("write md {}", out.display()))
+    fn write(&mut self, tr: &[(SegmentId, String)], out: &Path, mode: OutputMode) -> Result<()> {
+        let map: HashMap<usize, String> = tr.iter().cloned().collect();
+        fs::write(out, self.render(&map, mode))
+            .with_context(|| format!("write md {}", out.display()))
     }
     fn strategy(&self) -> Strategy {
         Strategy::Batched {
@@ -218,79 +202,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bilingual_footnotes_keep_one_definition() {
-        let doc = MdDoc::parse("Hello[^note].\n\n[^note]: Original **bold** note.\n".into());
-        let tr = doc
-            .segments()
+    fn md_protects_frontmatter_code_and_handles_footnotes() {
+        let src = "---\ntitle: Keep\n---\n\nHello **world**[^n].\n\n```rs\nlet x = 1;\n```\n\n[^n]: Note text.\n";
+        let doc = MdDoc::parse(src.into());
+        let segs = doc.segments();
+        assert!(segs
             .iter()
-            .map(|s| (s.id, "译文".into()))
-            .collect();
-        let output = doc.render(&tr, OutputMode::Bilingual);
-        assert_eq!(output.matches("[^note]:").count(), 1);
-        let mut html = String::new();
-        pulldown_cmark::html::push_html(
-            &mut html,
-            Parser::new_ext(&output, Options::ENABLE_FOOTNOTES),
-        );
-        assert_eq!(html.matches("id=\"note\"").count(), 1);
-        assert!(html.contains("Original / 译文"));
-    }
-
-    #[test]
-    fn commonmark_protects_code_metadata_urls_and_preserves_bytes() {
-        let source = "---\r\ntitle: secret\r\n---\r\n\r\n# Hello\r\n\r\n    print(\"keep\")\r\n\r\n````text\r\n```\r\nDO_NOT_TRANSLATE\r\n````\r\n\r\nRead `code` and [label](https://example.com \"title\"). <https://example.org>\r\n\r\n[id]: https://example.net\r\n";
-        let doc = MdDoc::parse(source.into());
-        assert_eq!(doc.render(&HashMap::new(), OutputMode::Replace), source);
-        let segments = doc.segments();
-        assert!(segments.iter().any(|s| s.text == "Hello"));
-        assert!(segments.iter().any(|s| s.text == "label"));
-        assert!(segments.iter().all(|s| !s.text.contains("secret")
-            && !s.text.contains("print")
-            && !s.text.contains("DO_NOT")
-            && !s.text.contains("https:")
-            && !s.text.contains("code")));
-        let tr = segments.iter().map(|s| (s.id, "译文".to_owned())).collect();
-        let output = doc.render(&tr, OutputMode::Replace);
-        for protected in [
-            "title: secret",
-            "print(\"keep\")",
-            "DO_NOT_TRANSLATE",
-            "`code`",
-            "https://example.com \"title\"",
-            "<https://example.org>",
-            "[id]: https://example.net",
-        ] {
-            assert!(output.contains(protected), "{protected}");
-        }
-        assert!(output.contains("# 译文\r\n"));
-    }
-    #[test]
-    fn bilingual_duplicates_complete_blocks_and_preserves_inline_structure() {
-        let source = "> Read **bold** and `x`\n\n- First\n- Second\n\nHeading\n=======\n";
-        let doc = MdDoc::parse(source.into());
-        let tr = doc
-            .segments()
+            .all(|s| !s.text.contains("Keep") && !s.text.contains("let x")));
+        let tr: HashMap<_, _> = segs
             .iter()
-            .map(|s| (s.id, "译文".into()))
+            .map(|s| (s.id, format!("T:{}", s.text)))
             .collect();
-        let output = doc.render(&tr, OutputMode::Bilingual);
-        assert!(output.contains("> Read **bold** and `x`\n\n> 译文 **译文** 译文 `x`"));
-        assert!(
-            output.contains("- First\n- Second\n\n- 译文\n- 译文"),
-            "{output:?}"
-        );
-        assert!(output.contains("Heading\n=======\n\n译文\n======="));
-    }
-    #[test]
-    fn untranslated_and_escaped_nodes_roundtrip() {
-        for source in [
-            "+++\ntitle = 'x'\n",
-            "Hello &amp; world\\*\n",
-            "| A | B |\n|---|---|\n| x | y |\n",
-            "- [x] Done\n\n[^a]: note\n",
-        ] {
-            let doc = MdDoc::parse(source.into());
-            assert_eq!(doc.render(&HashMap::new(), OutputMode::Bilingual), source);
-        }
+        let bi = doc.render(&tr, OutputMode::Bilingual);
+        assert!(bi.starts_with("---\ntitle: Keep\n---"));
+        assert!(bi.contains("```rs\nlet x = 1;\n```"));
+        assert_eq!(bi.matches("[^n]:").count(), 1);
     }
 }

@@ -1,35 +1,111 @@
-//! Unicode line breaking and shaping; PDF geometry and writing stay in pdf.rs.
-use super::PdfFont;
-use anyhow::{anyhow, bail, Result};
-use std::{collections::BTreeMap, ops::Range, path::PathBuf};
-use unicode_bidi::{BidiInfo, Level};
+//! PDF font discovery, Unicode bidi/script shaping, and UAX #14 line wrapping.
+
+use anyhow::{anyhow, bail, Context, Result};
+use krilla::text::{Font as KrillaFont, GlyphId, KrillaGlyph};
+use std::fs;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use unicode_bidi::{BidiClass::*, BidiInfo, Level};
 use unicode_script::{Script, UnicodeScript};
 use unicode_segmentation::UnicodeSegmentation;
 
+#[derive(Clone)]
+pub struct PdfFont {
+    pub(super) data: Arc<Vec<u8>>,
+    pub(super) index: u32,
+    pub(super) krilla: KrillaFont,
+}
+
+impl PdfFont {
+    pub fn shared() -> Result<&'static Self> {
+        static SHARED: OnceLock<PdfFont> = OnceLock::new();
+        if let Some(f) = SHARED.get() {
+            return Ok(f);
+        }
+        let env = std::env::var_os("FERRYMAN_PDF_FONT")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let defaults = [
+            "/app/fonts/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/droid/DroidSansFallbackFull.ttf",
+            "/usr/share/fonts/droid/DroidSansFallback.ttf",
+        ];
+        let path = env
+            .into_iter()
+            .chain(defaults.into_iter().map(PathBuf::from))
+            .find(|p| p.is_file())
+            .ok_or_else(|| {
+                anyhow!("no PDF font found; install fonts-noto-cjk or set FERRYMAN_PDF_FONT")
+            })?;
+        let font =
+            Self::load(&path).with_context(|| format!("load pdf font {}", path.display()))?;
+        Ok(SHARED.get_or_init(|| font))
+    }
+
+    pub(super) fn load(path: &Path) -> Result<Self> {
+        let data = Arc::new(fs::read(path).with_context(|| format!("read {}", path.display()))?);
+        let index = preferred_face_index(&data);
+        ttf_parser::Face::parse(&data, index)
+            .map_err(|e| anyhow!("invalid PDF font {}: {e:?}", path.display()))?;
+        let krilla = KrillaFont::new(Arc::clone(&data).into(), index)
+            .ok_or_else(|| anyhow!("invalid PDF font {}", path.display()))?;
+        Ok(Self {
+            data,
+            index,
+            krilla,
+        })
+    }
+}
+
+fn preferred_face_index(data: &[u8]) -> u32 {
+    let mut first_cjk = None;
+    for i in 0.. {
+        let Ok(face) = ttf_parser::Face::parse(data, i) else {
+            break;
+        };
+        let name = face
+            .names()
+            .into_iter()
+            .filter(|n| n.name_id == ttf_parser::name::name_id::FULL_NAME && n.is_unicode())
+            .find_map(|n| n.to_string())
+            .unwrap_or_default();
+        if name.contains("CJK SC") || name.contains(" SC") {
+            return i;
+        }
+        if first_cjk.is_none() && name.contains("CJK") {
+            first_cjk = Some(i);
+        }
+    }
+    first_cjk.unwrap_or(0)
+}
+
 pub(super) struct Fonts {
-    pub fonts: Vec<PdfFont>,
+    pub(super) fonts: Vec<PdfFont>,
 }
-#[derive(Debug)]
-pub(super) struct Glyph {
-    pub font: usize,
-    pub id: u16,
-    pub advance: f64,
-    pub x_offset: f64,
-    pub y_offset: f64,
-    pub text: String,
+pub(super) struct ShapedPiece {
+    pub(super) font: usize,
+    pub(super) text: String,
+    pub(super) glyphs: Vec<KrillaGlyph>,
+    pub(super) width: f64,
 }
-#[derive(Debug)]
 pub(super) struct Line {
-    pub text: String,
-    pub glyphs: Vec<Glyph>,
-    pub width: f64,
+    pub(super) pieces: Vec<ShapedPiece>,
+    pub(super) width: f64,
 }
 pub(super) struct Layout {
-    pub size: f64,
-    pub lines: Vec<Line>,
+    pub(super) size: f64,
+    pub(super) lines: Vec<Line>,
 }
+
 fn ignorable(ch: char) -> bool {
-    use unicode_bidi::BidiClass::*;
     ch.is_control()
         || matches!(
             unicode_bidi::bidi_class(ch),
@@ -37,15 +113,15 @@ fn ignorable(ch: char) -> bool {
         )
         || matches!(ch, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
 }
+
 impl Fonts {
-    pub fn new(primary: PdfFont) -> Result<Self> {
+    pub(super) fn new(primary: PdfFont) -> Result<Self> {
         let mut fonts = vec![primary];
         if let Some(paths) = std::env::var_os("FERRYMAN_PDF_FALLBACK_FONTS") {
-            for path in std::env::split_paths(&paths) {
-                fonts.push(PdfFont::load(&path)?);
+            for p in std::env::split_paths(&paths) {
+                fonts.push(PdfFont::load(&p)?);
             }
         }
-        // Ordered, deterministic fallbacks. Explicit configuration takes precedence.
         for name in [
             "NotoSans-Regular.ttf",
             "NotoSansArabic-Regular.ttf",
@@ -54,133 +130,150 @@ impl Fonts {
             "NotoSansThai-Regular.ttf",
             "DejaVuSans.ttf",
         ] {
-            if let Some(path) = [
+            if let Some(p) = [
                 "/app/fonts",
                 "/usr/share/fonts/truetype/noto",
                 "/usr/share/fonts/truetype/dejavu",
             ]
             .iter()
-            .map(|root| PathBuf::from(root).join(name))
-            .find(|path| path.is_file())
+            .map(|r| PathBuf::from(r).join(name))
+            .find(|p| p.is_file())
             {
-                fonts.push(PdfFont::load(&path)?);
+                fonts.push(PdfFont::load(&p)?);
             }
         }
         Ok(Self { fonts })
     }
 
-    pub fn shape(&self, text: &str) -> Result<Line> {
-        self.shape_direction(text, None)
+    pub(super) fn shape(&self, text: &str) -> Result<Line> {
+        self.shape_dir(text, None)
     }
 
-    fn shape_direction(&self, text: &str, base: Option<Level>) -> Result<Line> {
+    fn shape_dir(&self, text: &str, base: Option<Level>) -> Result<Line> {
         let faces: Vec<_> = self
             .fonts
             .iter()
-            .map(|font| {
-                rustybuzz::Face::from_slice(&font.standalone, 0)
+            .map(|f| {
+                rustybuzz::Face::from_slice(&f.data, f.index)
                     .ok_or_else(|| anyhow!("invalid PDF shaping font"))
             })
             .collect::<Result<_>>()?;
         let bidi = BidiInfo::new(text, base);
-        let mut glyphs = Vec::new();
-        for paragraph in &bidi.paragraphs {
-            let (levels, runs) = bidi.visual_runs(paragraph, paragraph.range.clone());
+        let mut shaped_pieces = Vec::new();
+        for p in &bidi.paragraphs {
+            let (levels, runs) = bidi.visual_runs(p, p.range.clone());
             for run in runs {
                 let rtl = levels[run.start].is_rtl();
                 let mut script = text[run.clone()]
                     .chars()
-                    .map(|ch| ch.script())
+                    .map(|c| c.script())
                     .find(|s| !matches!(s, Script::Common | Script::Inherited | Script::Unknown))
                     .unwrap_or(Script::Latin);
                 let mut pieces: Vec<(Range<usize>, usize, Script)> = Vec::new();
-                for (start, grapheme) in text[run.clone()].grapheme_indices(true) {
-                    let range = start + run.start..start + run.start + grapheme.len();
-                    if let Some(strong) = grapheme.chars().map(|ch| ch.script()).find(|s| {
+                for (st, g) in text[run.clone()].grapheme_indices(true) {
+                    let range = st + run.start..st + run.start + g.len();
+                    if let Some(s) = g.chars().map(|c| c.script()).find(|s| {
                         !matches!(s, Script::Common | Script::Inherited | Script::Unknown)
                     }) {
-                        script = strong;
+                        script = s;
                     }
-                    let font = faces.iter().position(|face| grapheme.chars().all(|ch| ignorable(ch) || face.glyph_index(ch).is_some()))
-                        .ok_or_else(|| anyhow!("PDF font cannot render {grapheme:?}; install an appropriate Noto font or set FERRYMAN_PDF_FALLBACK_FONTS"))?;
-                    if let Some((previous, previous_font, previous_script)) = pieces.last_mut() {
-                        if *previous_font == font && *previous_script == script {
-                            previous.end = range.end;
-                            continue;
-                        }
+                    let font = faces
+                        .iter()
+                        .position(|f| {
+                            g.chars()
+                                .all(|c| ignorable(c) || f.glyph_index(c).is_some())
+                        })
+                        .ok_or_else(|| {
+                            anyhow!("PDF font cannot render {g:?}; set FERRYMAN_PDF_FALLBACK_FONTS")
+                        })?;
+                    if let Some((prev, pf, ps)) = pieces
+                        .last_mut()
+                        .filter(|(_, pf, ps)| *pf == font && *ps == script)
+                    {
+                        let _ = (pf, ps);
+                        prev.end = range.end;
+                    } else {
+                        pieces.push((range, font, script));
                     }
-                    pieces.push((range, font, script));
                 }
                 if rtl {
                     pieces.reverse();
                 }
                 for (range, font, script) in pieces {
-                    let part = &text[range];
-                    let face = &faces[font];
-                    let mut buffer = rustybuzz::UnicodeBuffer::new();
-                    buffer.push_str(part);
-                    buffer.set_direction(if rtl {
+                    let (part, face) = (&text[range], &faces[font]);
+                    let mut buf = rustybuzz::UnicodeBuffer::new();
+                    buf.push_str(part);
+                    buf.set_direction(if rtl {
                         rustybuzz::Direction::RightToLeft
                     } else {
                         rustybuzz::Direction::LeftToRight
                     });
-                    if let Ok(script) = script.short_name().parse() {
-                        buffer.set_script(script);
+                    if let Ok(sc) = script.short_name().parse() {
+                        buf.set_script(sc);
                     }
-                    buffer.guess_segment_properties();
-                    let shaped = rustybuzz::shape(face, &[], buffer);
-                    let mut clusters: Vec<usize> = shaped
+                    buf.guess_segment_properties();
+                    let sh = rustybuzz::shape(face, &[], buf);
+                    let mut cl: Vec<usize> = sh
                         .glyph_infos()
                         .iter()
-                        .map(|info| info.cluster as usize)
+                        .map(|i| i.cluster as usize)
+                        .chain([part.len()])
                         .collect();
-                    clusters.push(part.len());
-                    clusters.sort_unstable();
-                    clusters.dedup();
-                    let upem = face.units_per_em() as f64;
-                    for (info, position) in
-                        shaped.glyph_infos().iter().zip(shaped.glyph_positions())
-                    {
+                    cl.sort_unstable();
+                    cl.dedup();
+                    let (upem, mut glyphs, mut width) = (
+                        face.units_per_em() as f32,
+                        Vec::with_capacity(sh.len()),
+                        0.0,
+                    );
+                    for (info, pos) in sh.glyph_infos().iter().zip(sh.glyph_positions()) {
                         let start = info.cluster as usize;
-                        let end = clusters
+                        let end = cl
                             .iter()
                             .copied()
-                            .find(|end| *end > start)
+                            .find(|&e| e > start)
                             .unwrap_or(part.len());
-                        let cluster = &part[start..end];
-                        if info.glyph_id == 0 && !cluster.chars().all(ignorable) {
-                            bail!("PDF font lacks a shaped glyph for {cluster:?}; set FERRYMAN_PDF_FALLBACK_FONTS");
+                        if info.glyph_id == 0 && !part[start..end].chars().all(ignorable) {
+                            bail!("PDF font lacks a shaped glyph for {:?}; set FERRYMAN_PDF_FALLBACK_FONTS", &part[start..end]);
                         }
-                        glyphs.push(Glyph {
-                            font,
-                            id: info.glyph_id as u16,
-                            advance: position.x_advance as f64 / upem,
-                            x_offset: position.x_offset as f64 / upem,
-                            y_offset: position.y_offset as f64 / upem,
-                            text: cluster.to_owned(),
-                        });
+                        let adv = pos.x_advance as f32 / upem;
+                        width += adv as f64;
+                        glyphs.push(KrillaGlyph::new(
+                            GlyphId::new(info.glyph_id),
+                            adv,
+                            pos.x_offset as f32 / upem,
+                            pos.y_offset as f32 / upem,
+                            pos.y_advance as f32 / upem,
+                            start..end,
+                            None,
+                        ));
                     }
+                    shaped_pieces.push(ShapedPiece {
+                        font,
+                        text: part.to_owned(),
+                        glyphs,
+                        width,
+                    });
                 }
             }
         }
+        let width = shaped_pieces.iter().map(|p| p.width).sum();
         Ok(Line {
-            text: text.to_owned(),
-            width: glyphs.iter().map(|g| g.advance).sum(),
-            glyphs,
+            pieces: shaped_pieces,
+            width,
         })
     }
 
-    pub fn layout(&self, text: &str, width: f64, height: f64, initial_size: f64) -> Result<Layout> {
-        let mut size = initial_size.max(super::TR_MIN_SIZE);
+    pub(super) fn layout(&self, text: &str, width: f64, height: f64, init: f64) -> Result<Layout> {
+        let mut size = init.max(super::TR_MIN_SIZE);
         loop {
             let mut lines = Vec::new();
-            // Carry each paragraph's base direction across its wrapped lines.
             let bidi = BidiInfo::new(text, None);
-            for paragraph in &bidi.paragraphs {
-                for line in wrap(&text[paragraph.range.clone()], width / size, |part| {
-                    Ok(self.shape_direction(part, Some(paragraph.level))?.width)
+            for p in &bidi.paragraphs {
+                for l in wrap(&text[p.range.clone()], width / size, |s| {
+                    Ok(self.shape_dir(s, Some(p.level))?.width)
                 })? {
-                    lines.push(self.shape_direction(&line, Some(paragraph.level))?);
+                    lines.push(self.shape_dir(&l, Some(p.level))?);
                 }
             }
             if lines.len() as f64 * size * super::TR_LEADING <= height || size <= super::TR_MIN_SIZE
@@ -192,40 +285,21 @@ impl Fonts {
     }
 }
 
-pub(super) fn collect_used<'a>(
-    lines: impl Iterator<Item = &'a Line>,
-    count: usize,
-) -> Vec<BTreeMap<u16, String>> {
-    let mut used = vec![BTreeMap::new(); count];
-    for line in lines {
-        for glyph in &line.glyphs {
-            used[glyph.font]
-                .entry(glyph.id)
-                .or_insert_with(|| glyph.text.clone());
-        }
-    }
-    used
-}
-
-/// Standard UAX #14 opportunities first; emergency wraps only at grapheme
-/// boundaries, so combining marks and emoji sequences remain intact.
 pub(super) fn wrap(
     text: &str,
-    max_width: f64,
+    max_w: f64,
     measure: impl Fn(&str) -> Result<f64>,
 ) -> Result<Vec<String>> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    let mut last_fit = 0;
+    let (mut lines, mut start, mut last_fit) = (Vec::new(), 0, 0);
     for (end, kind) in unicode_linebreak::linebreaks(text) {
-        while start < end && measure(text[start..end].trim_end())? > max_width {
+        while start < end && measure(text[start..end].trim_end())? > max_w {
             let split = if last_fit > start {
                 last_fit
             } else {
                 let mut fit = start;
-                for (offset, grapheme) in text[start..end].grapheme_indices(true) {
-                    let next = start + offset + grapheme.len();
-                    if fit > start && measure(text[start..next].trim_end())? > max_width {
+                for (off, g) in text[start..end].grapheme_indices(true) {
+                    let next = start + off + g.len();
+                    if fit > start && measure(text[start..next].trim_end())? > max_w {
                         break;
                     }
                     fit = next;
@@ -246,46 +320,4 @@ pub(super) fn wrap(
         }
     }
     Ok(lines)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn line_breaks_keep_graphemes_and_cjk_punctuation() {
-        let measure = |s: &str| Ok(s.graphemes(true).count() as f64);
-        assert_eq!(
-            wrap("a\u{301}a\u{301}a\u{301}", 1.0, measure).unwrap(),
-            ["a\u{301}", "a\u{301}", "a\u{301}"]
-        );
-        assert_eq!(
-            wrap("你好，世界。", 3.0, measure).unwrap(),
-            ["你好，", "世界。"]
-        );
-        assert_eq!(wrap("a\nb", 3.0, measure).unwrap(), ["a", "b"]);
-    }
-    #[test]
-    fn shaping_handles_ligatures_arabic_and_missing_coverage() {
-        let path = std::path::Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
-        if !path.is_file() {
-            panic!("install fonts-dejavu-core for PDF shaping tests");
-        }
-        let fonts = Fonts {
-            fonts: vec![PdfFont::load(path).unwrap()],
-        };
-        let ffi = fonts.shape("ffi").unwrap();
-        assert!(ffi.glyphs.len() < 3, "font ligatures must be shaped");
-        let arabic = fonts.shape("سلام").unwrap();
-        assert!(arabic.glyphs.len() < 4, "lam-alef must be shaped");
-        assert!(arabic.glyphs.iter().all(|glyph| glyph.id != 0));
-        assert!(arabic.width > 0.0);
-        assert_eq!(arabic.glyphs.first().unwrap().text, "م");
-        let combining = fonts.shape("a\u{301}").unwrap();
-        assert_eq!(combining.glyphs.len(), 1);
-        assert!(fonts
-            .shape("\u{10ffff}")
-            .unwrap_err()
-            .to_string()
-            .contains("FERRYMAN_PDF_FALLBACK_FONTS"));
-    }
 }

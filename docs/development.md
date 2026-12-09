@@ -10,11 +10,11 @@ ferryman/
 │   ├── ferryman-core/    # Document parsers/writers, batch queue, cache, OpenAI chat client & prompt adapters
 │   ├── ferryman-cli/     # `ferryman` CLI binary
 │   └── ferryman-web/     # `ferryman-web` Axum server, SQLite store, SSE hub, models, optional `lazycat` discovery
-├── web/                  # Vue 3 + TypeScript + Vite + Reka UI + TanStack Vue Query SPA
+├── web/                  # Vue 3 + TypeScript + Vite SPA
 │   └── src/
-│       ├── components/   # Domain panels + shared `components/ui/` primitives
-│       ├── composables/  # State owners: `useJobs`, `useSubmission`, `useFolder`, `useModels`
-│       └── lib/          # `api.ts`, `query.ts`, `types.ts`, and `generated/` (ts-rs output)
+│       ├── components/   # Domain panels + `components/ui/` (`AppDialog`, `AppIcon`, `Seg`)
+│       ├── composables/  # State owners: `useJobs`, `useModels`
+│       └── lib/          # `api.ts`, `format.ts`, `types.ts`, and `generated/` (ts-rs output)
 ├── docker/               # `Dockerfile` (standalone musl image) and `Dockerfile.lzc` (Lazycat scratch image)
 ├── scripts/              # Release staging, artifact verification, smoke checks, type & doc & dependency-age checks
 └── tests/                # Bun unit tests, Playwright UI regressions, and real-backend smoke tests
@@ -67,8 +67,8 @@ Notes:
 
 ## Frontend Conventions
 
-- **State & networking**: `useJobs`, `useSubmission`, `useFolder`, and `useModels` own domain state; [`web/src/lib/api.ts`](../web/src/lib/api.ts) centralizes Fetch timeouts and error classification. TanStack Vue Query manages caching, cancellation, and invalidation. `useJobs` subscribes to `/api/jobs/events` (SSE) with adaptive polling fallback that pauses when the page is hidden.
-- **Styling**: design tokens live in [`web/src/tokens.css`](../web/src/tokens.css), transitions in [`web/src/motion.css`](../web/src/motion.css) (honoring `prefers-reduced-motion`), and shared UI primitives under `web/src/components/ui/`.
+- **State & networking**: `useJobs` and `useModels` own shared domain state (with `AbortController` cancellation); [`web/src/lib/api.ts`](../web/src/lib/api.ts) centralizes Fetch timeouts, XHR uploads, and error classification. `useJobs` subscribes to `/api/jobs/events` (SSE) with adaptive polling fallback that pauses when the page is hidden.
+- **Styling**: design tokens, responsive layout, native `<dialog>` styling, and transitions (honoring `prefers-reduced-motion`) live in [`web/src/styles.css`](../web/src/styles.css), with shared dialog/icon components under `web/src/components/ui/`.
 - **Formatting**: run `bun run format` after editing frontend, test, or script files.
 
 ## Web HTTP API Overview

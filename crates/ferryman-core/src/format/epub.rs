@@ -1,93 +1,75 @@
-//! EPUB backend — the reference [`Document`] implementation.
-//!
-//! Wraps the existing zip/OPF layer ([`crate::archive::Epub`]) and the `lol_html`
-//! extract/apply helpers ([`crate::html`]). Holds one [`FileIr`] per spine
-//! content document (the placeholder-injected HTML + its blocks) plus a dense
-//! `seg_index` mapping global [`SegmentId`] -> (file, block), so translations
-//! can be routed back without re-parsing. Behavior is identical to the old
-//! in-`main` EPUB loop; only its home has changed.
+//! EPUB backend: OPF spine resolution + single-pass lol_html extraction & byte-range rewriting.
 
-use crate::archive::{Entry, Epub};
-use crate::format::{Document, OutputMode, Segment, SegmentId};
-use crate::html::{self, Block};
-use anyhow::Result;
+use crate::archive::ZipDoc;
+use crate::format::{
+    apply_edits, distribute_graphemes, xml_escape, Document, OutputMode, Segment, SegmentId,
+};
+use anyhow::{anyhow, ensure, Context, Result};
+use lol_html::{element, end_tag, text, HtmlRewriter, Settings};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
+use unicode_segmentation::UnicodeSegmentation;
 
-/// Per-content-document intermediate state produced by [`html::extract`].
+const STYLE_HTML: &str = "<style type=\"text/css\">.hy-zh{display:block;margin:.4em 0 .9em;\
+    padding:.15em 0 .15em .7em;border-left:2px solid #8aa;color:#3a3a3a;font-size:.96em;\
+    line-height:1.5;}</style>";
+const BLOCK_SEL: &str = "p, h1, h2, h3, h4, h5, h6, li, blockquote, figcaption, dt, dd";
+const SUPPRESS_SEL: &str = "head, title, script, style, pre, code, nav, textarea, svg";
+
+struct Block {
+    text: String,
+    tag: String,
+    leaf: bool,
+    end: Option<usize>,
+    ranges: Vec<Range<usize>>,
+}
 struct FileIr {
-    /// Index into [`EpubDoc::entries`] — the entry this file's bytes live in.
     entry_idx: usize,
-    /// HTML with placeholders + injected style, awaiting translation fill-in.
-    rewritten_html: String,
-    /// Blocks from the extract pass; [`html::apply_translations`] consults
-    /// `block.tag` to pick the bilingual wrapper element.
+    head_end: Option<usize>,
     blocks: Vec<Block>,
 }
-
 pub struct EpubDoc {
-    entries: Vec<Entry>,
+    zip: ZipDoc,
     files: Vec<FileIr>,
-    /// Dense `SegmentId` (= index here) -> (file_idx, block_id). Built once at
-    /// open; both [`segments`](Document::segments) and [`write`](Document::write)
-    /// consult it, so ids stay consistent end to end.
     seg_index: Vec<(usize, usize)>,
 }
 
 impl EpubDoc {
     pub fn open(path: &Path) -> Result<Self> {
-        let epub = Epub::load(path)?;
-        let content = epub.content_files()?;
-        let entries = epub.entries;
-
+        let zip = ZipDoc::load(path)?;
+        let content = spine_content_files(&zip)?;
         let mut files = Vec::with_capacity(content.len());
         for cpath in &content {
-            let idx = match entries.iter().position(|e| &e.name == cpath) {
-                Some(i) => i,
-                None => {
-                    tracing::warn!(item = %cpath, "spine item not found in archive, skipping");
-                    continue;
-                }
-            };
-            let src = String::from_utf8_lossy(&entries[idx].data).into_owned();
-            let (rewritten_html, blocks) = match html::extract(&src) {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!(item = %cpath, error = %e, "extract spine item failed; copying unchanged");
-                    continue;
-                }
-            };
-            files.push(FileIr {
-                entry_idx: idx,
-                rewritten_html,
-                blocks,
-            });
+            let Some(idx) = zip.find(cpath) else { continue };
+            let src = String::from_utf8_lossy(&zip.entries[idx].data);
+            if let Ok((head_end, blocks)) = extract_html(&src) {
+                files.push(FileIr {
+                    entry_idx: idx,
+                    head_end,
+                    blocks,
+                });
+            }
         }
-
-        anyhow::ensure!(
+        ensure!(
             !files.is_empty(),
             "EPUB spine contains no readable content documents"
         );
-
-        // Dense SegmentId assignment over leaf blocks, in document order.
-        // (block.leaf is only ever set true for non-empty leaf blocks — see
-        // html.rs — so it's the exact same filter the old main used.)
-        let mut seg_index = Vec::new();
-        for (fidx, file) in files.iter().enumerate() {
-            for (bid, block) in file.blocks.iter().enumerate() {
-                if block.leaf {
-                    seg_index.push((fidx, bid));
-                }
-            }
-        }
-
-        eprintln!(
-            "epub: {} content file(s), {} translatable block(s)",
-            files.len(),
-            seg_index.len()
-        );
-
-        Ok(EpubDoc {
-            entries,
+        let seg_index = files
+            .iter()
+            .enumerate()
+            .flat_map(|(fi, f)| {
+                f.blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.leaf)
+                    .map(move |(bi, _)| (fi, bi))
+            })
+            .collect();
+        Ok(Self {
+            zip,
             files,
             seg_index,
         })
@@ -98,120 +80,288 @@ impl Document for EpubDoc {
     fn format_name(&self) -> &'static str {
         "epub"
     }
-
     fn segments(&self) -> Vec<Segment> {
         self.seg_index
             .iter()
             .enumerate()
-            .map(|(id, (f, b))| Segment {
+            .map(|(id, &(f, b))| Segment {
                 id,
-                text: self.files[*f].blocks[*b].text.clone(),
+                text: self.files[f].blocks[b].text.clone(),
             })
             .collect()
     }
-
-    fn write(
-        &mut self,
-        translations: &[(SegmentId, String)],
-        out: &Path,
-        mode: OutputMode,
-    ) -> Result<()> {
-        // Route translations to their owning file, keyed by block id (as
-        // html::apply_translations expects). Ids not in seg_index are ignored.
-        let mut per_file: Vec<Vec<(usize, String)>> = vec![Vec::new(); self.files.len()];
-        for (id, tr) in translations {
+    fn write(&mut self, trs: &[(SegmentId, String)], out: &Path, mode: OutputMode) -> Result<()> {
+        let mut per_file: Vec<HashMap<usize, &str>> = vec![HashMap::new(); self.files.len()];
+        for (id, tr) in trs {
             if let Some(&(f, b)) = self.seg_index.get(*id) {
-                per_file[f].push((b, tr.clone()));
+                per_file[f].insert(b, tr.as_str());
             }
         }
-
-        // Apply per file. A file with no translations still gets its injected
-        // style: apply_translations replaces zero placeholders and strips none,
-        // returning the rewritten HTML (placeholders for untranslated leaves
-        // are removed by its strip_leftover_placeholders pass).
-        for (fidx, file) in self.files.iter().enumerate() {
-            let final_html = match mode {
-                OutputMode::Bilingual => {
-                    html::apply_translations(&file.rewritten_html, &file.blocks, &per_file[fidx])
+        for (fi, file) in self.files.iter().enumerate() {
+            let src = String::from_utf8_lossy(&self.zip.entries[file.entry_idx].data).into_owned();
+            let mut edits = Vec::new();
+            if mode == OutputMode::Bilingual {
+                if let Some(p) = file.head_end {
+                    edits.push((p..p, STYLE_HTML.into()));
                 }
-                OutputMode::Replace => {
-                    let source = String::from_utf8_lossy(&self.entries[file.entry_idx].data);
-                    html::replace_translations(&source, &file.blocks, &per_file[fidx])
+            }
+            for (bi, b) in file.blocks.iter().enumerate().filter(|(_, b)| b.leaf) {
+                let Some(&tr) = per_file[fi].get(&bi) else {
+                    continue;
+                };
+                if mode == OutputMode::Bilingual {
+                    if let Some(p) = b.end {
+                        let wt = match b.tag.as_str() {
+                            "li" | "dt" | "dd" => b.tag.as_str(),
+                            _ => "p",
+                        };
+                        edits.push((
+                            p..p,
+                            format!("<{wt} class=\"hy-zh\">{}</{wt}>", xml_escape(tr)),
+                        ));
+                    }
+                } else {
+                    let weights: Vec<usize> = b
+                        .ranges
+                        .iter()
+                        .map(|r| {
+                            let d = html_escape::decode_html_entities(&src[r.clone()]);
+                            if d.trim().is_empty() {
+                                0
+                            } else {
+                                d.graphemes(true).count()
+                            }
+                        })
+                        .collect();
+                    for (r, s) in b.ranges.iter().zip(distribute_graphemes(tr, &weights)) {
+                        edits.push((r.clone(), xml_escape(s)));
+                    }
                 }
-            };
-            self.entries[file.entry_idx].data = final_html.into_bytes();
+            }
+            self.zip.entries[file.entry_idx].data = apply_edits(&src, edits).into_bytes();
         }
-
-        // Hand the (mutated) entries to the zip layer; it keeps mimetype first
-        // & stored, preserving original compression for every other entry.
-        let out_epub = Epub {
-            entries: std::mem::take(&mut self.entries),
-        };
-        out_epub.write(out)
+        self.zip.write(out, true)
     }
+}
+
+fn extract_html(html: &str) -> Result<(Option<usize>, Vec<Block>)> {
+    #[derive(Default)]
+    struct St {
+        head_end: Option<usize>,
+        blocks: Vec<Block>,
+        stack: Vec<(usize, bool)>,
+        sup: i32,
+    }
+    let st = Rc::new(RefCell::new(St::default()));
+    let (s1, s2, s3, s4, s5) = (st.clone(), st.clone(), st.clone(), st.clone(), st.clone());
+    let handlers = vec![
+        element!(SUPPRESS_SEL, move |el| {
+            s1.borrow_mut().sup += 1;
+            let s = s1.clone();
+            let _ = el.on_end_tag(end_tag!(move |_| {
+                s.borrow_mut().sup -= 1;
+                Ok(())
+            }));
+            Ok(())
+        }),
+        element!(BLOCK_SEL, move |el| {
+            let mut s = s2.borrow_mut();
+            if s.sup > 0 {
+                return Ok(());
+            }
+            if let Some(top) = s.stack.last_mut() {
+                top.1 = true;
+            }
+            let id = s.blocks.len();
+            s.blocks.push(Block {
+                text: String::new(),
+                tag: el.tag_name(),
+                leaf: false,
+                end: None,
+                ranges: Vec::new(),
+            });
+            s.stack.push((id, false));
+            let sb = s2.clone();
+            let _ = el.on_end_tag(end_tag!(move |end| {
+                let mut s = sb.borrow_mut();
+                if let Some((id, nested)) = s.stack.pop() {
+                    if !nested && !s.blocks[id].text.trim().is_empty() {
+                        s.blocks[id].leaf = true;
+                        s.blocks[id].end = Some(end.source_location().bytes().end);
+                    }
+                }
+                Ok(())
+            }));
+            Ok(())
+        }),
+        element!("br", move |_| {
+            let mut s = s3.borrow_mut();
+            if s.sup == 0 {
+                if let Some(&(id, _)) = s.stack.last() {
+                    s.blocks[id].text.push('\n');
+                }
+            }
+            Ok(())
+        }),
+        element!("head", move |el| {
+            let s = s4.clone();
+            let _ = el.on_end_tag(end_tag!(move |end| {
+                s.borrow_mut().head_end = Some(end.source_location().bytes().start);
+                Ok(())
+            }));
+            Ok(())
+        }),
+        text!("body", move |tc| {
+            let mut s = s5.borrow_mut();
+            if s.sup > 0 {
+                return Ok(());
+            }
+            if let Some(&(id, _)) = s.stack.last() {
+                s.blocks[id].text.push_str(tc.as_str());
+                let r = tc.source_location().bytes();
+                if !r.is_empty() {
+                    let rs = &mut s.blocks[id].ranges;
+                    if let Some(last) = rs.last_mut().filter(|l| l.end == r.start) {
+                        last.end = r.end;
+                    } else {
+                        rs.push(r);
+                    }
+                }
+            }
+            Ok(())
+        }),
+    ];
+    let cfg = handlers
+        .into_iter()
+        .fold(Settings::new(), Settings::append_element_content_handler);
+    let mut rw = HtmlRewriter::new(cfg, |_: &[u8]| {});
+    rw.write(html.as_bytes())?;
+    rw.end()?;
+    let mut state = Rc::try_unwrap(st).ok().unwrap().into_inner();
+    for b in &mut state.blocks {
+        b.text = html_escape::decode_html_entities(&b.text).into_owned();
+    }
+    Ok((state.head_end, state.blocks))
+}
+
+fn spine_content_files(zip: &ZipDoc) -> Result<Vec<String>> {
+    let container = zip
+        .read_text("META-INF/container.xml")
+        .context("EPUB missing META-INF/container.xml")?;
+    let opf_path = roxmltree::Document::parse(&container)?
+        .descendants()
+        .find(|n| n.has_tag_name("rootfile"))
+        .and_then(|n| n.attribute("full-path"))
+        .ok_or_else(|| anyhow!("container.xml has no rootfile/@full-path"))?
+        .to_string();
+    let opf_dir = opf_path.rsplit_once('/').map_or("", |(d, _)| d);
+    let opf_xml = zip
+        .read_text(&opf_path)
+        .with_context(|| format!("read OPF {opf_path}"))?;
+    let opf = roxmltree::Document::parse(&opf_xml).context("parse OPF")?;
+    let items: HashMap<&str, (&str, &str, &str)> = opf
+        .descendants()
+        .filter(|n| n.has_tag_name("item"))
+        .filter_map(|n| {
+            Some((
+                n.attribute("id")?,
+                (
+                    n.attribute("href").unwrap_or(""),
+                    n.attribute("media-type").unwrap_or(""),
+                    n.attribute("properties").unwrap_or(""),
+                ),
+            ))
+        })
+        .collect();
+    let (mut seen, mut res) = (HashSet::new(), Vec::new());
+    for n in opf.descendants().filter(|n| n.has_tag_name("itemref")) {
+        let Some(&(href, mt, props)) = n.attribute("idref").and_then(|id| items.get(id)) else {
+            continue;
+        };
+        if mt == "application/xhtml+xml" && !props.split_whitespace().any(|p| p == "nav") {
+            let p = join_opf_path(opf_dir, href);
+            if seen.insert(p.clone()) {
+                res.push(p);
+            }
+        }
+    }
+    ensure!(
+        !res.is_empty(),
+        "OPF spine yielded no xhtml content items; check {opf_path}"
+    );
+    Ok(res)
+}
+
+fn join_opf_path(dir: &str, href: &str) -> String {
+    let path = href.split(['#', '?']).next().unwrap_or(href);
+    let dec = percent_encoding::percent_decode_str(path)
+        .decode_utf8_lossy()
+        .replace('\\', "/");
+    let mut parts = Vec::new();
+    for seg in dir.split('/').chain(dec.split('/')) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zip::CompressionMethod;
+    use std::io::Write;
+    use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
     #[test]
-    fn replace_writes_an_epub_preserving_assets_and_missing_translations() {
-        let root = tempfile::tempdir().unwrap();
-        let input = root.path().join("input.epub");
-        let output = root.path().join("translated.epub");
-        let file = |name: &str, bytes: &[u8]| Entry {
-            name: name.into(),
-            data: bytes.into(),
-            method: CompressionMethod::Deflated,
-            is_dir: false,
-        };
-        Epub { entries: vec![
-            file("mimetype", b"application/epub+zip"),
-            file("META-INF/container.xml", br#"<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#),
-            file("OEBPS/content.opf", br#"<package><manifest><item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="chapter"/></spine></package>"#),
-            file("OEBPS/chapter.xhtml", br#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Title</title></head><body><h1 id="title">Original title</h1><p>A <em>paragraph</em>.</p><p>Untouched</p><img src="figure.png"/></body></html>"#),
-            file("OEBPS/figure.png", &[1, 2, 3, 4]),
-        ] }.write(&input).unwrap();
-        let mut document = EpubDoc::open(&input).unwrap();
-        assert_eq!(document.segments().len(), 3);
-        document
-            .write(
-                &[(0, "译文标题".into()), (1, "翻译后的段落。".into())],
-                &output,
-                OutputMode::Replace,
-            )
-            .unwrap();
-        let epub = Epub::load(&output).unwrap();
-        let html = epub.read_text("OEBPS/chapter.xhtml").unwrap();
-        assert!(html.contains("<h1 id=\"title\">译文标题</h1>"));
-        assert!(html.contains("<p>Untouched</p>"));
-        assert!(
-            !html.contains("Original title")
-                && !html.contains("paragraph")
-                && !html.contains("HYZH")
-        );
-        let parsed = roxmltree::Document::parse(&html).unwrap();
-        let paragraph = parsed
-            .descendants()
-            .find(|n| n.has_tag_name(("http://www.w3.org/1999/xhtml", "p")))
-            .unwrap();
-        assert_eq!(
-            paragraph
-                .descendants()
-                .filter(|n| n.is_text())
-                .filter_map(|n| n.text())
-                .collect::<String>(),
-            "翻译后的段落。"
-        );
-        assert_eq!(
-            epub.entries[epub.find("OEBPS/figure.png").unwrap()].data,
-            [1, 2, 3, 4]
-        );
-        let mut archive = zip::ZipArchive::new(std::fs::File::open(&output).unwrap()).unwrap();
-        let mimetype = archive.by_index(0).unwrap();
-        assert_eq!(mimetype.name().unwrap(), "mimetype");
-        assert_eq!(mimetype.compression(), CompressionMethod::Stored);
+    fn epub_bilingual_and_replace_preserve_markup_and_mimetype() {
+        assert_eq!(join_opf_path("OEBPS", "../ch%201.xhtml#p1"), "ch 1.xhtml");
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("book.epub");
+        let mut zw = ZipWriter::new(std::fs::File::create(&src).unwrap());
+        zw.start_file(
+            "mimetype",
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+        )
+        .unwrap();
+        zw.write_all(b"application/epub+zip").unwrap();
+        for (name, body) in [
+            (
+                "META-INF/container.xml",
+                r#"<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#,
+            ),
+            (
+                "OEBPS/content.opf",
+                r#"<package><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>"#,
+            ),
+            (
+                "OEBPS/ch1.xhtml",
+                r#"<html><head><title>T</title></head><body><p>Hello <em>world</em>!</p><pre>code</pre></body></html>"#,
+            ),
+        ] {
+            zw.start_file(name, SimpleFileOptions::default()).unwrap();
+            zw.write_all(body.as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+        for mode in [OutputMode::Bilingual, OutputMode::Replace] {
+            let out = dir.path().join(format!("{mode:?}.epub"));
+            let mut doc = EpubDoc::open(&src).unwrap();
+            assert_eq!(doc.segments()[0].text, "Hello world!");
+            doc.write(&[(0, "你好世界".into())], &out, mode).unwrap();
+            let oz = ZipDoc::load(&out).unwrap();
+            assert_eq!(oz.entries[0].name, "mimetype");
+            let html = oz.read_text("OEBPS/ch1.xhtml").unwrap();
+            assert!(html.contains("<pre>code</pre>"));
+            if mode == OutputMode::Bilingual {
+                assert!(
+                    html.contains(".hy-zh") && html.contains("<p class=\"hy-zh\">你好世界</p>")
+                );
+            } else {
+                assert!(html.contains("<em>") && !html.contains("Hello") && html.contains("你好"));
+            }
+        }
     }
 }

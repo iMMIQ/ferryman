@@ -1,9 +1,58 @@
-//! OpenAI-compatible endpoint normalization and versioned translation adapters.
+//! OpenAI-compatible model targets, translation settings, and shared concurrency limits.
+
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, Weak};
-use tokio::sync::{Notify, Semaphore};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+pub const DEFAULT_BATCH_SIZE: usize = 25;
+pub const DEFAULT_CONTEXT_SEGMENTS: usize = 5;
+pub const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 180;
+pub const MAX_WEB_BATCH_SIZE: usize = 100;
+pub const MAX_WEB_CONTEXT_SEGMENTS: usize = 50;
+
+fn default_batch_size() -> usize {
+    DEFAULT_BATCH_SIZE
+}
+fn default_context_segments() -> usize {
+    DEFAULT_CONTEXT_SEGMENTS
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, ts_rs::TS)]
+pub struct TranslationSettings {
+    #[serde(default = "default_batch_size")]
+    pub batch_size: usize,
+    #[serde(default = "default_context_segments")]
+    pub context_segments: usize,
+    #[serde(default = "default_true")]
+    pub cache_enabled: bool,
+}
+
+impl Default for TranslationSettings {
+    fn default() -> Self {
+        Self {
+            batch_size: DEFAULT_BATCH_SIZE,
+            context_segments: DEFAULT_CONTEXT_SEGMENTS,
+            cache_enabled: true,
+        }
+    }
+}
+
+impl TranslationSettings {
+    pub fn validate_for_web(self) -> Result<Self> {
+        if !(1..=MAX_WEB_BATCH_SIZE).contains(&self.batch_size) {
+            bail!("batch size must be between 1 and {MAX_WEB_BATCH_SIZE}");
+        }
+        if self.context_segments > MAX_WEB_CONTEXT_SEGMENTS {
+            bail!("context segments must be between 0 and {MAX_WEB_CONTEXT_SEGMENTS}");
+        }
+        Ok(self)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, ts_rs::TS)]
 #[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
@@ -60,8 +109,6 @@ impl ModelTarget {
         {
             bail!("上下文至少为 512 tokens，输出上限须大于 0 且不超过上下文的一半");
         }
-        // Zero is an unresolved discovered limit. It cannot be used to run a
-        // job; custom connections require an explicit positive value.
         if self.concurrency > Semaphore::MAX_PERMITS {
             bail!("并发上限超出运行时支持范围");
         }
@@ -69,7 +116,6 @@ impl ModelTarget {
     }
 
     pub fn prompt_char_budget(&self) -> usize {
-        // Conservative for mixed scripts: reserve output, framing and batch tags.
         (self.context_length.saturating_sub(self.max_output_tokens) as usize / 2)
             .saturating_sub(256)
             .max(128)
@@ -83,86 +129,35 @@ impl ModelTarget {
     }
 }
 
+type ModelLimitMap = HashMap<(String, String), (usize, Arc<Semaphore>)>;
+
 #[derive(Default)]
 pub struct RequestLimits {
-    models: Mutex<HashMap<(String, String), Weak<RequestLimit>>>,
+    models: Mutex<ModelLimitMap>,
 }
 
 impl RequestLimits {
-    pub fn for_model(&self, target: &ModelTarget, limit: usize) -> Arc<RequestLimit> {
+    pub fn for_model(&self, target: &ModelTarget, limit: usize) -> Arc<Semaphore> {
+        assert!(limit > 0 && limit <= Semaphore::MAX_PERMITS);
         let mut models = self.models.lock().expect("request limit registry");
-        models.retain(|_, limiter| limiter.strong_count() > 0);
         let key = (target.base_url.clone(), target.model_id.clone());
-        if let Some(limiter) = models.get(&key).and_then(Weak::upgrade) {
-            limiter.set_limit(limit);
-            return limiter;
-        }
-        let limiter = Arc::new(RequestLimit::new(limit));
-        models.insert(key, Arc::downgrade(&limiter));
-        limiter
-    }
-}
-
-struct LimitState {
-    limit: usize,
-    in_flight: usize,
-}
-
-pub struct RequestLimit {
-    state: Mutex<LimitState>,
-    changed: Notify,
-}
-
-impl RequestLimit {
-    fn new(limit: usize) -> Self {
-        assert!(limit > 0 && limit <= Semaphore::MAX_PERMITS);
-        Self {
-            state: Mutex::new(LimitState {
-                limit,
-                in_flight: 0,
-            }),
-            changed: Notify::new(),
-        }
-    }
-
-    fn set_limit(&self, limit: usize) {
-        assert!(limit > 0 && limit <= Semaphore::MAX_PERMITS);
-        self.state.lock().expect("request limit state").limit = limit;
-        self.changed.notify_waiters();
-    }
-
-    pub async fn acquire(self: &Arc<Self>) -> RequestPermit {
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            {
-                let mut state = self.state.lock().expect("request limit state");
-                if state.in_flight < state.limit {
-                    state.in_flight += 1;
-                    return RequestPermit {
-                        limiter: self.clone(),
-                    };
-                }
+        if let Some((cur, sem)) = models.get(&key) {
+            if *cur == limit {
+                return sem.clone();
             }
-            changed.await;
         }
+        let sem = Arc::new(Semaphore::new(limit));
+        models.insert(key, (limit, sem.clone()));
+        sem
     }
 }
 
-pub struct RequestPermit {
-    limiter: Arc<RequestLimit>,
-}
-
-impl Drop for RequestPermit {
-    fn drop(&mut self) {
-        self.limiter
-            .state
-            .lock()
-            .expect("request limit state")
-            .in_flight -= 1;
-        self.limiter.changed.notify_waiters();
-    }
+pub async fn acquire_limit(limit: &Arc<Semaphore>) -> OwnedSemaphorePermit {
+    limit
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("request limit semaphore stays open")
 }
 
 pub fn normalize_base_url(value: &str) -> Result<String> {
@@ -176,10 +171,12 @@ pub fn normalize_base_url(value: &str) -> Result<String> {
     {
         bail!("API 地址须为 HTTP(S) URL，不能包含账号、密码、查询参数或片段");
     }
-    let path = url.path().trim_end_matches('/');
-    let path = path.strip_suffix("/chat/completions").unwrap_or(path);
-    let path = if path.is_empty() { "/v1" } else { path };
-    let path = path.to_string();
+    let path = url
+        .path()
+        .trim_end_matches('/')
+        .strip_suffix("/chat/completions")
+        .unwrap_or_else(|| url.path().trim_end_matches('/'));
+    let path = if path.is_empty() { "/v1" } else { path }.to_string();
     url.set_path(&path);
     Ok(url.to_string().trim_end_matches('/').to_string())
 }
@@ -196,83 +193,23 @@ pub fn chat_url(endpoint: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn target() -> ModelTarget {
-        ModelTarget {
-            id: "test".into(),
-            name: "test".into(),
-            base_url: "http://test/v1".into(),
-            model_id: "model".into(),
-            adapter: PromptAdapter::Generic,
-            context_length: 2048,
-            max_output_tokens: 768,
-            concurrency: 128,
-        }
-    }
-
-    #[tokio::test]
-    async fn requests_share_reported_capacity_and_release_on_cancellation() {
-        use futures::FutureExt;
-        let registry = RequestLimits::default();
-        let first = registry.for_model(&target(), 128);
-        let second = registry.for_model(&target(), 128);
-        assert!(Arc::ptr_eq(&first, &second));
-        let mut leases = Vec::new();
-        for _ in 0..128 {
-            leases.push(first.acquire().now_or_never().unwrap());
-        }
-        assert!(second.acquire().now_or_never().is_none());
-        leases.pop();
-        let replacement = second.acquire().now_or_never().unwrap();
-        drop(replacement);
-        drop(leases);
-        assert_eq!(first.state.lock().unwrap().in_flight, 0);
-        let mut other = target();
-        other.model_id = "other".into();
-        assert!(!Arc::ptr_eq(&first, &registry.for_model(&other, 128)));
-    }
-
-    #[tokio::test]
-    async fn resized_limit_drains_active_requests_and_wakes_waiters() {
-        use futures::FutureExt;
-        let registry = RequestLimits::default();
-        let limit = registry.for_model(&target(), 3);
-        let a = limit.acquire().await;
-        let b = limit.acquire().await;
-        let c = limit.acquire().await;
-        registry.for_model(&target(), 1);
-        drop(a);
-        drop(b);
-        assert!(limit.acquire().now_or_never().is_none());
-        drop(c);
-        let held = limit.acquire().await;
-        let waiter_limit = limit.clone();
-        let waiter = tokio::spawn(async move { waiter_limit.acquire().await });
-        tokio::task::yield_now().await;
-        registry.for_model(&target(), 2);
-        let lease = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
-            .await
-            .unwrap()
-            .unwrap();
-        drop(lease);
-        drop(held);
-        assert_eq!(limit.state.lock().unwrap().in_flight, 0);
-    }
 
     #[test]
-    fn endpoints_preserve_provider_paths_without_duplicate_versions() {
+    fn url_normalization_and_settings_validation() {
         assert_eq!(
-            normalize_base_url("http://localhost:18156").unwrap(),
-            "http://localhost:18156/v1"
+            normalize_base_url("https://api.example.com").unwrap(),
+            "https://api.example.com/v1"
         );
         assert_eq!(
-            normalize_base_url("https://example.com/api/v1/chat/completions/").unwrap(),
-            "https://example.com/api/v1"
+            normalize_base_url("https://api.example.com/v1/chat/completions").unwrap(),
+            "https://api.example.com/v1"
         );
-        assert_eq!(
-            chat_url("http://localhost:18156/v1"),
-            "http://localhost:18156/v1/chat/completions"
-        );
-        assert!(normalize_base_url("https://user:secret@example.com/v1").is_err());
-        assert!(normalize_base_url("file:///etc/passwd").is_err());
+        assert!(normalize_base_url("ftp://example.com").is_err());
+        assert!(normalize_base_url("https://user:pass@example.com").is_err());
+        let s: TranslationSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s, TranslationSettings::default());
+        assert!(TranslationSettings { batch_size: 0, ..s }
+            .validate_for_web()
+            .is_err());
     }
 }

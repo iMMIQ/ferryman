@@ -5,17 +5,17 @@ import type { ModelInfo } from "../lib/generated/ModelInfo";
 import type { PromptAdapter } from "../lib/generated/PromptAdapter";
 import { errorText } from "../lib/format";
 import AppDialog from "./ui/AppDialog.vue";
-import AppButton from "./ui/AppButton.vue";
-import AppNotice from "./ui/AppNotice.vue";
+
 const props = defineProps<{ store: ModelsStore }>();
-const open = ref(false),
-  editing = ref(false),
-  busy = ref(false),
-  error = ref("");
+const open = ref(false);
+const editing = ref(false);
+const busy = ref(false);
+const error = ref("");
 const aliases = ref<string[]>([]);
 const form = ref<HTMLFormElement>();
 let editTrigger: HTMLElement | null = null;
-const draft = reactive({
+
+const emptyDraft = () => ({
   id: null as string | null,
   name: "",
   base_url: "",
@@ -26,27 +26,32 @@ const draft = reactive({
   max_output_tokens: 768,
   concurrency: 4,
 });
-function manage() {
-  open.value = true;
-}
+const draft = reactive(emptyDraft());
+
+const modelRows = (m: ModelInfo): [string, string | number][] => [
+  ["来源", m.source === "custom" ? "自定义 API" : "自动发现"],
+  ["模型 ID", m.target.model_id],
+  ["API 地址", m.target.base_url],
+  [
+    "提示词",
+    m.target.adapter === "index_translate" ? "Index-Translate" : "通用翻译",
+  ],
+  ["上下文预算", `${m.target.context_length} tokens`],
+  ["输出预算", `${m.target.max_output_tokens} tokens`],
+  [
+    m.source === "discovered" ? "服务端并发上限" : "自定义并发上限",
+    m.source === "discovered"
+      ? (m.server_max_active ?? "未知")
+      : m.target.concurrency,
+  ],
+  ...(m.devices.length
+    ? ([["设备", m.devices.join("、")]] as [string, string][])
+    : []),
+];
+
 async function edit(model?: ModelInfo) {
   editTrigger = document.activeElement as HTMLElement;
-  Object.assign(
-    draft,
-    model
-      ? { ...model.target, api_key: "" }
-      : {
-          id: null,
-          name: "",
-          base_url: "",
-          model_id: "",
-          api_key: "",
-          adapter: "generic",
-          context_length: 2048,
-          max_output_tokens: 768,
-          concurrency: 4,
-        },
-  );
+  Object.assign(draft, model ? { ...model.target, api_key: "" } : emptyDraft());
   aliases.value = [];
   error.value = "";
   editing.value = true;
@@ -63,176 +68,134 @@ async function finishEdit() {
     : document.getElementById("add-custom-model")
   )?.focus();
 }
-function revealInvalid(event: Event) {
-  const details = (event.target as HTMLElement).closest("details");
-  if (details) details.open = true;
-}
-async function readModels() {
+async function runBusy(fn: () => Promise<void>) {
   busy.value = true;
   error.value = "";
   try {
-    const result = await props.store.probe({
+    await fn();
+  } catch (e) {
+    error.value = errorText(e);
+  } finally {
+    busy.value = false;
+  }
+}
+const readModels = () =>
+  runBusy(async () => {
+    const res = await props.store.probe({
       base_url: draft.base_url,
       api_key: draft.api_key || null,
       id: draft.id,
     });
-    aliases.value = result.models;
+    aliases.value = res.models;
     if (!draft.model_id && aliases.value.length)
       draft.model_id = aliases.value[0]!;
-    if (result.context_length) {
-      draft.context_length = result.context_length;
+    if (res.context_length) {
+      draft.context_length = res.context_length;
       draft.max_output_tokens = Math.min(
         8192,
-        Math.floor(result.context_length / 2),
+        Math.floor(res.context_length / 2),
       );
     }
-  } catch (e) {
-    error.value = errorText(e);
-  } finally {
-    busy.value = false;
-  }
-}
-async function save() {
-  busy.value = true;
-  error.value = "";
-  try {
+  });
+const save = () =>
+  runBusy(async () => {
     await props.store.save({ ...draft, api_key: draft.api_key || null });
     busy.value = false;
     await finishEdit();
-  } catch (e) {
-    error.value = errorText(e);
-  } finally {
-    busy.value = false;
-  }
-}
-async function remove(id: string) {
-  busy.value = true;
-  error.value = "";
-  try {
-    await props.store.remove(id);
-  } catch (e) {
-    error.value = errorText(e);
-  } finally {
-    busy.value = false;
-  }
-}
-defineExpose({ manage });
+  });
+const remove = (id: string) => runBusy(() => props.store.remove(id));
+const revealInvalid = (e: Event) => {
+  const d = (e.target as HTMLElement).closest("details");
+  if (d) d.open = true;
+};
+
+defineExpose({ manage: () => (open.value = true) });
 </script>
 <template>
   <AppDialog
-    v-model:open="open"
     id="model-dialog"
+    v-model:open="open"
     title="模型与 API"
     :busy="busy"
   >
-    <div class="model-toolbar">
-      <AppButton
+    <div class="row wrap">
+      <button
         v-if="store.discoveryEnabled.value"
         id="discover-models"
         :disabled="store.state.pending || busy"
         @click="store.discover"
       >
         {{ store.state.pending ? "正在发现…" : "刷新自动发现" }}
-      </AppButton>
-      <AppButton id="add-custom-model" :disabled="busy" @click="edit()"
-        >添加自定义 API</AppButton
-      >
+      </button>
+      <button id="add-custom-model" :disabled="busy" @click="edit()">
+        添加自定义 API
+      </button>
     </div>
-    <AppNotice :message="store.state.error || store.error.value" />
-    <p v-if="store.state.partial" class="helper-text" role="status">
+    <div
+      v-if="store.state.error || store.error.value"
+      class="notice error"
+      role="alert"
+    >
+      <span>{{ store.state.error || store.error.value }}</span>
+    </div>
+    <p v-if="store.state.partial" class="muted" role="status">
       发现结果不完整，已保留之前的模型记录。
     </p>
-    <ul v-if="store.state.warnings.length" class="helper-text">
-      <li v-for="warning in store.state.warnings" :key="warning">
-        {{ warning }}
-      </li>
+    <ul v-if="store.state.warnings.length" class="muted">
+      <li v-for="w in store.state.warnings" :key="w">{{ w }}</li>
     </ul>
     <TransitionGroup
       tag="ul"
-      name="model-list"
+      name="list"
       class="api-model-list"
       aria-label="可选模型"
-      @before-leave="(element) => element.setAttribute('inert', '')"
+      @before-leave="(el) => el.setAttribute('inert', '')"
     >
-      <li v-for="model in store.models.value" :key="model.target.id">
-        <div>
-          <div class="model-heading">
-            <strong>{{ model.target.name }}</strong
-            ><span
-              class="model-connection-state"
-              :class="{ unavailable: !model.available }"
-              >{{ model.available ? "可用" : "不可用" }}</span
-            >
-          </div>
-          <details class="model-details">
-            <summary>连接详情</summary>
-            <dl class="detail-fields">
-              <dt>来源</dt>
-              <dd>
-                {{ model.source === "custom" ? "自定义 API" : "自动发现" }}
-              </dd>
-              <dt>模型 ID</dt>
-              <dd>{{ model.target.model_id }}</dd>
-              <dt>API 地址</dt>
-              <dd>{{ model.target.base_url }}</dd>
-              <dt>提示词</dt>
-              <dd>
-                {{
-                  model.target.adapter === "index_translate"
-                    ? "Index-Translate"
-                    : "通用翻译"
-                }}
-              </dd>
-              <dt>上下文预算</dt>
-              <dd>{{ model.target.context_length }} tokens</dd>
-              <dt>输出预算</dt>
-              <dd>{{ model.target.max_output_tokens }} tokens</dd>
-              <dt>
-                {{
-                  model.source === "discovered"
-                    ? "服务端并发上限"
-                    : "自定义并发上限"
-                }}
-              </dt>
-              <dd>
-                {{
-                  model.source === "discovered"
-                    ? (model.server_max_active ?? "未知")
-                    : model.target.concurrency
-                }}
-              </dd>
-              <template v-if="model.devices.length"
-                ><dt>设备</dt>
-                <dd>{{ model.devices.join("、") }}</dd></template
-              >
-            </dl>
-          </details>
+      <li v-for="m in store.models.value" :key="m.target.id">
+        <div class="row between wrap">
+          <strong>{{ m.target.name }}</strong>
+          <span
+            class="model-connection-state"
+            :class="{ unavailable: !m.available }"
+            >{{ m.available ? "可用" : "不可用" }}</span
+          >
         </div>
-        <div v-if="model.source === 'custom'" class="model-toolbar">
-          <AppButton
+        <details class="model-details muted">
+          <summary>连接详情</summary>
+          <dl class="detail-fields">
+            <template v-for="[k, v] in modelRows(m)" :key="k"
+              ><dt>{{ k }}</dt>
+              <dd>{{ v }}</dd></template
+            >
+          </dl>
+        </details>
+        <div v-if="m.source === 'custom'" class="row wrap">
+          <button
             :disabled="busy"
-            :aria-label="`编辑 ${model.target.name}`"
-            @click="edit(model)"
-            >编辑</AppButton
+            :aria-label="`编辑 ${m.target.name}`"
+            @click="edit(m)"
           >
-          <AppButton
+            编辑
+          </button>
+          <button
             :disabled="busy"
-            :aria-label="`移除 ${model.target.name}`"
-            @click="remove(model.target.id)"
-            >移除</AppButton
+            :aria-label="`移除 ${m.target.name}`"
+            @click="remove(m.target.id)"
           >
+            移除
+          </button>
         </div>
       </li>
     </TransitionGroup>
-    <p v-if="!store.models.value.length" class="helper-text">暂无模型</p>
+    <p v-if="!store.models.value.length" class="muted">暂无模型</p>
     <Transition
       name="panel"
-      @before-leave="(element) => element.setAttribute('inert', '')"
+      @before-leave="(el) => el.setAttribute('inert', '')"
     >
       <form
         v-if="editing"
-        ref="form"
         id="custom-api-form"
+        ref="form"
         class="api-model-form"
         @submit.prevent="save"
         @invalid.capture="revealInvalid"
@@ -265,9 +228,9 @@ defineExpose({ manage });
                 draft.id ? '留空保留已保存的 Key' : '本地服务可留空'
               "
           /></label>
-          <AppButton id="read-api-models" @click="readModels"
-            >读取模型列表</AppButton
-          >
+          <button id="read-api-models" type="button" @click="readModels">
+            读取模型列表
+          </button>
           <label
             >模型 ID<input
               v-model="draft.model_id"
@@ -277,9 +240,9 @@ defineExpose({ manage });
               maxlength="512"
           /></label>
           <datalist id="api-model-aliases">
-            <option v-for="alias in aliases" :key="alias" :value="alias" />
+            <option v-for="a in aliases" :key="a" :value="a" />
           </datalist>
-          <details class="settings model-parameters">
+          <details class="settings">
             <summary>模型参数</summary>
             <label
               >翻译提示词<select v-model="draft.adapter" name="api_adapter">
@@ -287,7 +250,7 @@ defineExpose({ manage });
                 <option value="index_translate">Index-Translate</option>
               </select></label
             >
-            <div class="tuning-grid">
+            <div class="grid2">
               <label
                 >上下文上限<input
                   v-model.number="draft.context_length"
@@ -316,13 +279,15 @@ defineExpose({ manage });
               /></label>
             </div>
           </details>
-          <div class="model-toolbar">
-            <AppButton type="submit" variant="primary">保存 API</AppButton
-            ><AppButton @click="finishEdit">取消编辑</AppButton>
+          <div class="row wrap">
+            <button type="submit" class="primary">保存 API</button
+            ><button type="button" @click="finishEdit">取消编辑</button>
           </div>
         </fieldset>
       </form>
     </Transition>
-    <AppNotice :message="error" />
+    <div v-if="error" class="notice error" role="alert">
+      <span>{{ error }}</span>
+    </div>
   </AppDialog>
 </template>

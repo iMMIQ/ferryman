@@ -1,10 +1,10 @@
+//! Geometric PDF text extraction, CID /W normalization, and paragraph reconstruction.
+
 use super::{ASCENT, DESCENT};
+use lopdf::{Object, ObjectId};
 use pdf_extract::OutputDev;
+use std::collections::BTreeMap;
 
-// ── extraction-side text cleanup ────────────────────────────────────────────
-
-/// Ligatures TeX-y PDFs decode to (U+FB00..); expand so the model sees plain
-/// letters and the display font needs no ligature glyphs.
 const LIGATURES: &[(char, &str)] = &[
     ('\u{FB00}', "ff"),
     ('\u{FB01}', "fi"),
@@ -14,154 +14,80 @@ const LIGATURES: &[(char, &str)] = &[
     ('\u{FB05}', "st"),
     ('\u{FB06}', "st"),
 ];
+pub(super) type MediaBoxGeo = (f64, f64, f64, f64);
 
-/// Clean one extracted line for translation and display: expand ligatures,
-/// map exotic spaces to ' ', drop soft hyphens/control chars/BOM, collapse
-/// table-of-contents dot leaders and space runs, trim.
-pub(super) fn normalize_line(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
+pub(super) fn rot(angle: f64, x: f64, y: f64) -> (f64, f64) {
+    let (s, c) = angle.sin_cos();
+    (x * c - y * s, x * s + y * c)
+}
+
+pub(super) fn normalize_line(raw: &str) -> (String, bool) {
+    let (mut out, mut chars, mut leader) = (
+        String::with_capacity(raw.len()),
+        raw.chars().peekable(),
+        false,
+    );
+    let sp = |o: &mut String| {
+        if !o.is_empty() && !o.ends_with(' ') {
+            o.push(' ');
+        }
+    };
     while let Some(c) = chars.next() {
-        // Dot-leader runs (". . . ." / "....") → a single space, so TOC lines
-        // translate as "1.1. Openings 7" instead of dots soup. Four or more
-        // dots (spaces allowed between) is a leader; shorter runs stay as
-        // written (sentence periods, the literary ". . ." ellipsis).
-        if c == '.' {
-            let mut lookahead = chars.clone();
+        if matches!(c, '.' | '·') {
             let mut dots = 1usize;
-            loop {
-                match lookahead.next() {
-                    Some('.') => dots += 1,
-                    Some(' ') => {} // spaces between dots are part of the run
-                    _ => break,
+            for n in chars.clone() {
+                if matches!(n, '.' | '·') {
+                    dots += 1;
+                } else if n != ' ' {
+                    break;
                 }
             }
             if dots >= 4 {
-                out.push(' ');
-                // Consume the whole run: every dot and the spaces between
-                // them, up to whatever followed it (the page number).
-                while matches!(chars.peek(), Some('.') | Some(' ')) {
+                leader = true;
+                sp(&mut out);
+                while matches!(chars.peek(), Some('.' | '·' | ' ')) {
                     chars.next();
                 }
                 continue;
             }
         }
         match c {
-            '\u{00AD}' | '\u{FEFF}' => {}               // soft hyphen, BOM
-            '\u{00A0}' | '\u{2007}' | '\u{2008}'        // exotic spaces → ' '
-            | '\u{2009}' | '\u{200A}' | '\u{202F}' => out.push(' '),
-            c if (c as u32) < 0x20 || (0x7F..0xA0).contains(&(c as u32)) => {} // controls
-            c => {
-                if let Some((_, expansion)) = LIGATURES.iter().find(|(l, _)| *l == c) {
-                    out.push_str(expansion);
-                } else {
-                    out.push(c);
-                }
-            }
+            '\u{00AD}' | '\u{FEFF}' => {}
+            ' ' | '\u{00A0}' | '\u{2007}'..='\u{200A}' | '\u{202F}' => sp(&mut out),
+            c if (c as u32) < 0x20 || (0x7F..0xA0).contains(&(c as u32)) => {}
+            c => match LIGATURES.iter().find(|(l, _)| *l == c) {
+                Some((_, exp)) => out.push_str(exp),
+                None => out.push(c),
+            },
         }
     }
-    // Collapse space runs (never leading, never consecutive) and trim.
-    let mut collapsed = String::with_capacity(out.len());
-    for c in out.chars() {
-        if c == ' ' {
-            if !collapsed.is_empty() && !collapsed.ends_with(' ') {
-                collapsed.push(' ');
-            }
-        } else {
-            collapsed.push(c);
-        }
-    }
-    collapsed.trim_end().to_string()
+    (out.trim_end().to_string(), leader)
 }
 
-/// Whether a normalized paragraph carries translatable content: it must
-/// contain at least one letter, so page numbers ("9"), section numbers
-/// ("1.1.2.") and rules ("———") pass through untouched.
-pub(super) fn is_translatable(line: &str) -> bool {
-    line.chars().any(char::is_alphabetic)
-}
-
-// ── geometric extraction (custom OutputDev) ─────────────────────────────────
-
-/// Rotate `(x, y)` by `angle` radians (about the origin).
-pub(super) fn rot(angle: f64, x: f64, y: f64) -> (f64, f64) {
-    let (s, c) = angle.sin_cos();
-    (x * c - y * s, x * s + y * c)
-}
-
-/// One positioned run of characters — a "visual line" piece, already rotated
-/// into a left-to-right reading frame (`y` still points up). All geometry a
-/// paragraph or a redraw needs lives here.
 #[derive(Debug, Clone)]
 pub(super) struct RawLine {
     pub(super) text: String,
-    /// Left edge of the first character.
     pub(super) x0: f64,
-    /// Right edge of the last character (origin + advance).
     pub(super) x1: f64,
-    /// Baseline `y`.
     pub(super) y: f64,
-    /// Font size (CTM-scaled).
     pub(super) size: f64,
-    /// Text direction in PDF user space, radians (0 = upright, left→right).
     pub(super) angle: f64,
-    /// Largest gap between consecutive characters (a dot-leader or column
-    /// split inside the line; wrapped body text never exceeds a word space).
     pub(super) max_gap: f64,
 }
 
-impl RawLine {
-    /// Estimated top of the line's ink.
-    pub(super) fn top(&self) -> f64 {
-        self.y + self.size * ASCENT
-    }
-    /// Estimated bottom of the line's ink.
-    pub(super) fn bot(&self) -> f64 {
-        self.y - self.size * DESCENT
-    }
-}
-
-/// An [`OutputDev`] that keeps character geometry instead of flattening to
-/// text: characters accumulate into [`RawLine`]s while the baseline, angle
-/// and gaps are consistent; pages collect sorted (top→bottom, left→right).
 #[derive(Default)]
 pub(super) struct GeoCollector {
     pub(super) pages: Vec<(MediaBoxGeo, Vec<RawLine>)>,
-    pub(super) media: Option<MediaBoxGeo>,
-    pub(super) lines: Vec<RawLine>,
-    pub(super) buf: String,
-    pub(super) buf_x0: f64,
-    pub(super) buf_y: f64,
-    pub(super) buf_size: f64,
-    pub(super) buf_angle: f64,
-    pub(super) buf_max_gap: f64,
-    /// Width of the whitespace run currently in progress (spaces and
-    /// positioning jumps), committed to `buf_max_gap when ink resumes.
-    pub(super) run_ws: f64,
-    pub(super) last_x1: f64,
-}
-
-pub(super) type MediaBoxGeo = (f64, f64, f64, f64); // llx lly urx ury
-
-/// Whether a raw line contains a dot-leader run — four or more dots with
-/// only spaces between them (`. . . .`, `....`). The dots are ink, so the
-/// whitespace-run tracker can't see the leader as one gap; the text is the
-/// only witness. Three or fewer dots stay ordinary punctuation.
-pub(super) fn has_dot_leader(raw: &str) -> bool {
-    let mut dots = 0;
-    for c in raw.chars() {
-        match c {
-            '.' | '·' => dots += 1,
-            ' ' => {}
-            _ => {
-                if dots >= 4 {
-                    return true;
-                }
-                dots = 0;
-            }
-        }
-    }
-    dots >= 4
+    media: Option<MediaBoxGeo>,
+    lines: Vec<RawLine>,
+    buf: String,
+    x0: f64,
+    y: f64,
+    size: f64,
+    angle: f64,
+    max_gap: f64,
+    run_ws: f64,
+    last_x1: f64,
 }
 
 impl GeoCollector {
@@ -169,108 +95,93 @@ impl GeoCollector {
         if self.buf.is_empty() {
             return;
         }
-        let text = normalize_line(&self.buf);
+        let (text, leader) = normalize_line(&self.buf);
         if !text.is_empty() {
-            let max_gap = if has_dot_leader(&self.buf) {
-                self.buf_size * 8.0 // a leader: never merges with anything
-            } else {
-                self.buf_max_gap
-            };
             self.lines.push(RawLine {
                 text,
-                x0: self.buf_x0,
+                x0: self.x0,
                 x1: self.last_x1,
-                y: self.buf_y,
-                size: self.buf_size,
-                angle: self.buf_angle,
-                max_gap,
+                y: self.y,
+                size: self.size,
+                angle: self.angle,
+                max_gap: if leader {
+                    self.size * 8.0
+                } else {
+                    self.max_gap
+                },
             });
         }
         self.buf.clear();
-        self.buf_max_gap = 0.0;
-        self.run_ws = 0.0;
+        (self.max_gap, self.run_ws) = (0.0, 0.0);
     }
 }
 
 impl OutputDev for GeoCollector {
     fn begin_page(
         &mut self,
-        _page_num: u32,
-        media_box: &pdf_extract::MediaBox,
-        _art_box: Option<(f64, f64, f64, f64)>,
+        _: u32,
+        mb: &pdf_extract::MediaBox,
+        _: Option<(f64, f64, f64, f64)>,
     ) -> Result<(), pdf_extract::OutputError> {
         self.flush();
-        self.media = Some((media_box.llx, media_box.lly, media_box.urx, media_box.ury));
+        self.media = Some((mb.llx, mb.lly, mb.urx, mb.ury));
         Ok(())
     }
-
     fn end_page(&mut self) -> Result<(), pdf_extract::OutputError> {
         self.flush();
-        if let Some(media) = self.media.take() {
-            // 0.5pt-wide y buckets keep pieces on the same baseline together.
+        if let Some(m) = self.media.take() {
             self.lines.sort_by(|a, b| {
-                let ka = ((a.y * 2.0).round() as i64, a.x0);
-                let kb = ((b.y * 2.0).round() as i64, b.x0);
-                kb.0.cmp(&ka.0).then_with(|| ka.1.total_cmp(&kb.1))
+                ((b.y * 2.0).round() as i64)
+                    .cmp(&((a.y * 2.0).round() as i64))
+                    .then_with(|| a.x0.total_cmp(&b.x0))
             });
-            self.pages.push((media, std::mem::take(&mut self.lines)));
+            self.pages.push((m, std::mem::take(&mut self.lines)));
         }
         Ok(())
     }
-
     fn output_character(
         &mut self,
         trm: &pdf_extract::Transform,
         width: f64,
         spacing: f64,
         font_size: f64,
-        char: &str,
+        ch: &str,
     ) -> Result<(), pdf_extract::OutputError> {
-        if char.is_empty() {
+        if ch.is_empty() {
             return Ok(());
         }
-        // trm = Tsm × Tm × CTM; its translation is the glyph origin in user
-        // space and its linear part encodes scale + rotation. The effective
-        // size is the geometric mean scale; the angle orients reading.
-        let det = trm.m11 * trm.m22 - trm.m12 * trm.m21;
-        let size = font_size * det.abs().sqrt().max(1e-6);
+        let size = font_size
+            * (trm.m11 * trm.m22 - trm.m12 * trm.m21)
+                .abs()
+                .sqrt()
+                .max(1e-6);
         let angle = trm.m12.atan2(trm.m11);
-        let (x, y) = rot(-angle, trm.m31, trm.m32); // reading frame
+        let (x, y) = rot(-angle, trm.m31, trm.m32);
         let adv = width * size;
-
-        let same_line = !self.buf.is_empty()
-            && (y - self.buf_y).abs() <= size.max(self.buf_size) * 0.35
-            && (angle - self.buf_angle).abs() <= 0.1
+        let same = !self.buf.is_empty()
+            && (y - self.y).abs() <= size.max(self.size) * 0.35
+            && (angle - self.angle).abs() <= 0.1
             && x >= self.last_x1 - size * 0.25
-            && x - self.last_x1 <= size * 1.7; // wider than this = a column gap
-        if !same_line {
+            && x - self.last_x1 <= size * 1.7;
+        if !same {
             self.flush();
-            self.buf_x0 = x;
-            self.buf_y = y;
-            self.buf_size = size;
-            self.buf_angle = angle;
-        } else if char == " " {
-            // A space glyph: its advance (+ word/char spacing) is whitespace.
+            (self.x0, self.y, self.size, self.angle) = (x, y, size, angle);
+        } else if ch == " " {
             self.run_ws += adv + spacing;
         } else {
             let gap = x - self.last_x1;
             if gap > size * 0.14 && !self.buf.ends_with(' ') {
-                self.buf.push(' '); // a word gap the PDF placed with positioning
+                self.buf.push(' ');
                 self.run_ws += gap;
             }
-            // The whitespace run ends at this glyph: a leader-sized run is a
-            // dot-leader or a TOC title→page-number fill, not a word space.
-            if self.run_ws > self.buf_max_gap {
-                self.buf_max_gap = self.run_ws;
-            }
+            self.max_gap = self.max_gap.max(self.run_ws);
             self.run_ws = 0.0;
         }
-        self.buf.push_str(char);
-        self.buf_size = self.buf_size.max(size);
+        self.buf.push_str(ch);
+        self.size = self.size.max(size);
         self.last_x1 = x + adv;
         Ok(())
     }
-
     fn begin_word(&mut self) -> Result<(), pdf_extract::OutputError> {
         Ok(())
     }
@@ -278,6 +189,250 @@ impl OutputDev for GeoCollector {
         Ok(())
     }
     fn end_line(&mut self) -> Result<(), pdf_extract::OutputError> {
-        Ok(()) // line boundaries come from geometry, not operators
+        Ok(())
+    }
+}
+
+pub(super) fn normalize_cid_widths(doc: &mut lopdf::Document) {
+    let num = |o: &Object| match o {
+        Object::Integer(i) => Some(*i as f64),
+        Object::Real(r) => Some(*r as f64),
+        _ => None,
+    };
+    let ids: Vec<ObjectId> = doc
+        .objects
+        .iter()
+        .filter(|(_, o)| {
+            o.as_dict()
+                .is_ok_and(|d| d.has(b"CIDSystemInfo") && d.get(b"W").is_ok())
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    for id in ids {
+        let entries = match doc.get_object(id).and_then(|o| o.as_dict()?.get(b"W")) {
+            Ok(Object::Reference(r)) => doc
+                .get_object(*r)
+                .and_then(|o| o.as_array().cloned())
+                .unwrap_or_default(),
+            Ok(Object::Array(a)) => a.clone(),
+            _ => continue,
+        };
+        let (mut widths, mut i) = (BTreeMap::new(), 0);
+        while i + 1 < entries.len() {
+            let Ok(c) = entries[i].as_i64() else { break };
+            if let Ok(wa) = entries[i + 1].as_array() {
+                for (j, w) in wa.iter().enumerate() {
+                    if let Some(v) = num(w) {
+                        widths.insert(c + j as i64, v);
+                    }
+                }
+                i += 2;
+            } else if let (Ok(last), Some(w)) =
+                (entries[i + 1].as_i64(), entries.get(i + 2).and_then(num))
+            {
+                for g in c..=last {
+                    widths.insert(g, w);
+                }
+                i += 3;
+            } else {
+                break;
+            }
+        }
+        if widths.is_empty() {
+            continue;
+        }
+        let (mut new_w, mut run): (Vec<Object>, Vec<(i64, f64)>) = (Vec::new(), Vec::new());
+        for (g, v) in widths {
+            if run
+                .last()
+                .is_some_and(|&(last, _)| last + 1 != g || run.len() >= 100)
+            {
+                new_w.push(Object::Integer(run[0].0));
+                new_w.push(Object::Array(
+                    run.drain(..)
+                        .map(|(_, v)| {
+                            if (v - v.round()).abs() < 1e-6 {
+                                Object::Integer(v.round() as i64)
+                            } else {
+                                Object::Real(v as f32)
+                            }
+                        })
+                        .collect(),
+                ));
+            }
+            run.push((g, v));
+        }
+        if !run.is_empty() {
+            new_w.push(Object::Integer(run[0].0));
+            new_w.push(Object::Array(
+                run.into_iter()
+                    .map(|(_, v)| {
+                        if (v - v.round()).abs() < 1e-6 {
+                            Object::Integer(v.round() as i64)
+                        } else {
+                            Object::Real(v as f32)
+                        }
+                    })
+                    .collect(),
+            ));
+        }
+        if let Ok(d) = doc.get_object_mut(id).and_then(Object::as_dict_mut) {
+            d.set(b"W", Object::Array(new_w));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PageCols {
+    pub(super) x0: f64,
+    pub(super) x1: f64,
+    pub(super) leading: f64,
+}
+
+pub(super) fn page_cols<'a>(lines: impl IntoIterator<Item = &'a RawLine>) -> Option<PageCols> {
+    let list: Vec<&RawLine> = lines.into_iter().collect();
+    if list.is_empty() {
+        return None;
+    }
+    let (mut starts, mut sizes): (Vec<_>, Vec<_>) = list.iter().map(|l| (l.x0, l.size)).unzip();
+    starts.sort_by(f64::total_cmp);
+    sizes.sort_by(f64::total_cmp);
+    let mid = starts.len() / 2;
+    let body = sizes[mid];
+    let mut deltas: Vec<f64> = list
+        .windows(2)
+        .map(|w| w[0].y - w[1].y)
+        .filter(|&d| d > body * 0.3 && d < body * 3.0)
+        .collect();
+    deltas.sort_by(f64::total_cmp);
+    let leading = deltas
+        .get(deltas.len().saturating_sub(1) / 2)
+        .copied()
+        .unwrap_or(body * 1.35)
+        .max(body * 0.9);
+    Some(PageCols {
+        x0: starts[mid],
+        x1: list.iter().map(|l| l.x1).fold(f64::MIN, f64::max),
+        leading,
+    })
+}
+
+fn is_page_num(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty()
+        && t.chars().count() <= 5
+        && (t.chars().all(|c| c.is_ascii_digit()) || t.chars().all(|c| "ivxlcdm".contains(c)))
+}
+
+fn can_continue(
+    l: &RawLine,
+    b: &RawLine,
+    prev_x1: f64,
+    next_x0: f64,
+    lead_ref: Option<f64>,
+) -> bool {
+    let smax = l.size.max(b.size);
+    (l.size - b.size).abs() <= 0.18 * smax
+        && l.max_gap <= 6.0 * smax
+        && b.max_gap <= 6.0 * smax
+        && !is_page_num(&l.text)
+        && !is_page_num(&b.text)
+        && l.x1 >= prev_x1 - l.size * 1.7
+        && b.x0 <= next_x0 + 0.6 * b.size
+        && lead_ref.is_none_or(|r| {
+            let d = l.y - b.y;
+            d >= 0.35 * smax && d <= 2.0 * r
+        })
+}
+
+pub(super) fn join_lines(a: &str, b: &str) -> String {
+    if let Some(h) = a.strip_suffix('-') {
+        if b.chars().next().is_some_and(char::is_lowercase) {
+            return format!("{h}{b}");
+        }
+    }
+    format!("{a} {b}")
+}
+
+pub(super) struct Para {
+    pub(super) lines: Vec<RawLine>,
+    pub(super) text: String,
+    pub(super) x0: f64,
+    pub(super) x1: f64,
+    pub(super) top: f64,
+    pub(super) bot: f64,
+    pub(super) size: f64,
+    pub(super) translatable: bool,
+    pub(super) merged_into: Option<(usize, usize)>,
+}
+
+impl Para {
+    fn new(lines: Vec<RawLine>) -> Self {
+        let mut sizes: Vec<f64> = lines.iter().map(|l| l.size).collect();
+        sizes.sort_by(f64::total_cmp);
+        let text = lines.iter().fold(String::new(), |acc, l| {
+            if acc.is_empty() {
+                l.text.clone()
+            } else {
+                join_lines(&acc, &l.text)
+            }
+        });
+        Self {
+            x0: lines.iter().map(|l| l.x0).fold(f64::MAX, f64::min),
+            x1: lines.iter().map(|l| l.x1).fold(f64::MIN, f64::max),
+            top: lines.first().map_or(0.0, |l| l.y + l.size * ASCENT),
+            bot: lines.last().map_or(0.0, |l| l.y - l.size * DESCENT),
+            size: sizes[sizes.len() / 2],
+            translatable: text.chars().any(char::is_alphabetic),
+            lines,
+            text,
+            merged_into: None,
+        }
+    }
+}
+
+pub(super) fn build_paragraphs(lines: Vec<RawLine>) -> Vec<Para> {
+    let Some(cols) = page_cols(&lines) else {
+        return Vec::new();
+    };
+    let mut groups: Vec<Vec<RawLine>> = Vec::new();
+    for line in lines {
+        if groups
+            .last()
+            .and_then(|g| g.last())
+            .is_some_and(|p| can_continue(p, &line, cols.x1, cols.x0, Some(cols.leading)))
+        {
+            groups.last_mut().unwrap().push(line);
+        } else {
+            groups.push(vec![line]);
+        }
+    }
+    groups.into_iter().map(Para::new).collect()
+}
+
+pub(super) fn merge_across_pages(pages: &mut [(MediaBoxGeo, Vec<Para>)]) {
+    let cols: Vec<_> = pages
+        .iter()
+        .map(|(_, ps)| page_cols(ps.iter().flat_map(|p| &p.lines)))
+        .collect();
+    for i in 1..pages.len() {
+        let (Some(pc), Some(cc)) = (cols[i - 1], cols[i]) else {
+            continue;
+        };
+        let merge = match (pages[i - 1].1.last(), pages[i].1.first()) {
+            (Some(p), Some(c)) => {
+                can_continue(p.lines.last().unwrap(), &c.lines[0], pc.x1, cc.x0, None)
+            }
+            _ => false,
+        };
+        if merge {
+            let text = pages[i].1[0].text.clone();
+            let prev = (i - 1, pages[i - 1].1.len() - 1);
+            let owner = pages[prev.0].1[prev.1].merged_into.unwrap_or(prev);
+            let first = &mut pages[owner.0].1[owner.1];
+            first.text = join_lines(&first.text, &text);
+            first.translatable = first.text.chars().any(char::is_alphabetic);
+            pages[i].1[0].merged_into = Some(owner);
+        }
     }
 }

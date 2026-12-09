@@ -1,0 +1,318 @@
+//! Unified line/block text backend for SRT, VTT, ASS/SSA, LRC, and TXT.
+
+use crate::format::{Document, OutputMode, Segment, SegmentId, Strategy};
+use anyhow::{Context, Result};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlainKind {
+    Srt,
+    Vtt,
+    Ass,
+    Lrc,
+    Txt,
+}
+
+impl PlainKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Srt => "srt",
+            Self::Vtt => "vtt",
+            Self::Ass => "ass",
+            Self::Lrc => "lrc",
+            Self::Txt => "txt",
+        }
+    }
+}
+
+struct Cue {
+    framing: String,
+    text: String,
+    timed: bool,
+}
+impl Cue {
+    fn pass(line: impl Into<String>) -> Self {
+        Self {
+            framing: line.into(),
+            text: String::new(),
+            timed: false,
+        }
+    }
+}
+
+pub struct PlainDoc {
+    kind: PlainKind,
+    cues: Vec<Cue>,
+}
+
+impl PlainDoc {
+    pub fn open(path: &Path, kind: PlainKind) -> Result<Self> {
+        let src = fs::read_to_string(path)
+            .with_context(|| format!("read {} {}", kind.name(), path.display()))?;
+        Ok(Self::parse(&src, kind))
+    }
+
+    fn parse(src: &str, kind: PlainKind) -> Self {
+        let norm = src.replace("\r\n", "\n").replace('\r', "\n");
+        let cues = match kind {
+            PlainKind::Srt | PlainKind::Vtt => parse_timed(&norm),
+            PlainKind::Ass => parse_ass(&norm),
+            PlainKind::Lrc => parse_lrc(&norm),
+            PlainKind::Txt => norm
+                .split('\n')
+                .map(|l| {
+                    if l.trim().is_empty() || l.trim_start().starts_with('[') {
+                        Cue::pass(l)
+                    } else {
+                        Cue {
+                            framing: String::new(),
+                            text: l.to_string(),
+                            timed: true,
+                        }
+                    }
+                })
+                .collect(),
+        };
+        Self { kind, cues }
+    }
+
+    fn render(&self, tr: &HashMap<usize, String>, mode: OutputMode) -> String {
+        let mut out = Vec::with_capacity(self.cues.len());
+        for (i, c) in self.cues.iter().enumerate() {
+            if !c.timed {
+                out.push(c.framing.clone());
+                continue;
+            }
+            let bi = mode == OutputMode::Bilingual && !c.text.is_empty();
+            match (self.kind, tr.get(&i)) {
+                (PlainKind::Srt | PlainKind::Vtt, None) if c.text.is_empty() => {
+                    out.push(c.framing.clone())
+                }
+                (PlainKind::Srt | PlainKind::Vtt, None) => {
+                    out.push(format!("{}\n{}", c.framing, c.text))
+                }
+                (PlainKind::Srt | PlainKind::Vtt, Some(t)) => {
+                    out.push(if bi {
+                        format!("{}\n{}\n{t}", c.framing, c.text)
+                    } else {
+                        format!("{}\n{t}", c.framing)
+                    });
+                }
+                (PlainKind::Ass, None) => out.push(format!("{}{}", c.framing, c.text)),
+                (PlainKind::Ass, Some(t)) => {
+                    out.push(if bi {
+                        format!("{}{}\\N{t}", c.framing, c.text)
+                    } else {
+                        format!("{}{t}", c.framing)
+                    });
+                }
+                (PlainKind::Lrc | PlainKind::Txt, None) => {
+                    out.push(format!("{}{}", c.framing, c.text))
+                }
+                (PlainKind::Lrc | PlainKind::Txt, Some(t)) => {
+                    if bi {
+                        out.push(format!("{}{}", c.framing, c.text));
+                    }
+                    out.push(format!("{}{t}", c.framing));
+                }
+            }
+        }
+        match self.kind {
+            PlainKind::Srt | PlainKind::Vtt => out.join("\n\n") + "\n",
+            PlainKind::Ass => out.join("\n") + "\n",
+            PlainKind::Lrc | PlainKind::Txt => out.join("\n"),
+        }
+    }
+}
+
+impl Document for PlainDoc {
+    fn format_name(&self) -> &'static str {
+        self.kind.name()
+    }
+    fn segments(&self) -> Vec<Segment> {
+        self.cues
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.timed && !c.text.trim().is_empty())
+            .map(|(id, c)| Segment {
+                id,
+                text: c.text.clone(),
+            })
+            .collect()
+    }
+    fn write(&mut self, tr: &[(SegmentId, String)], out: &Path, mode: OutputMode) -> Result<()> {
+        let map: HashMap<_, _> = tr.iter().cloned().collect();
+        fs::write(out, self.render(&map, mode))
+            .with_context(|| format!("write {} {}", self.kind.name(), out.display()))
+    }
+    fn strategy(&self) -> Strategy {
+        Strategy::Batched {
+            batch_size: 25,
+            context: 5,
+        }
+    }
+}
+
+fn parse_timed(norm: &str) -> Vec<Cue> {
+    let (mut cues, mut block) = (Vec::new(), Vec::new());
+    let flush = |block: &mut Vec<&str>, cues: &mut Vec<Cue>| {
+        if block.iter().any(|l| !l.trim().is_empty()) {
+            if let Some(t) = block.iter().position(|l| l.contains("-->")) {
+                cues.push(Cue {
+                    framing: block[..=t].join("\n"),
+                    text: block[t + 1..].join("\n"),
+                    timed: true,
+                });
+            } else {
+                cues.push(Cue::pass(block.join("\n")));
+            }
+        }
+        block.clear();
+    };
+    for line in norm.split('\n') {
+        if line.trim().is_empty() {
+            flush(&mut block, &mut cues);
+        } else {
+            block.push(line);
+        }
+    }
+    flush(&mut block, &mut cues);
+    cues
+}
+
+fn parse_ass(norm: &str) -> Vec<Cue> {
+    let (mut cues, mut sec, mut commas) = (Vec::new(), "", 9usize);
+    for line in norm.split('\n') {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            sec = t;
+        } else if sec.eq_ignore_ascii_case("[events]") {
+            if let Some(fmt) = t.strip_prefix("Format:") {
+                let fs: Vec<_> = fmt.split(',').map(str::trim).collect();
+                commas = fs
+                    .iter()
+                    .rposition(|f| f.eq_ignore_ascii_case("Text"))
+                    .unwrap_or(fs.len().saturating_sub(1));
+            } else if let Some(rest) = line.strip_prefix("Dialogue:") {
+                let mut pos = 0;
+                for _ in 0..commas {
+                    if let Some(i) = rest[pos..].find(',') {
+                        pos += i + 1;
+                    } else {
+                        pos = rest.len();
+                        break;
+                    }
+                }
+                let (head, tf) = (&rest[..pos], &rest[pos..]);
+                let mut end = 0;
+                while let Some(r) = tf[end..].strip_prefix('{') {
+                    if let Some(c) = r.find('}') {
+                        end += c + 2;
+                    } else {
+                        break;
+                    }
+                }
+                cues.push(Cue {
+                    framing: format!("Dialogue:{head}{}", &tf[..end]),
+                    text: tf[end..].to_string(),
+                    timed: true,
+                });
+                continue;
+            }
+        }
+        cues.push(Cue::pass(line));
+    }
+    cues
+}
+
+fn parse_lrc(norm: &str) -> Vec<Cue> {
+    norm.split('\n')
+        .map(|line| {
+            let (mut prefix, mut rest) = (String::new(), line);
+            while let Some(after) = rest.strip_prefix('[') {
+                let Some(close) = after.find(']') else { break };
+                let tag = &after[..close];
+                let mut parts = tag.split(':');
+                if !parts
+                    .next()
+                    .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                    || parts.next().is_none()
+                {
+                    break;
+                }
+                prefix.push_str(&format!("[{tag}]"));
+                rest = &after[close + 1..];
+            }
+            if prefix.is_empty() {
+                Cue::pass(line)
+            } else {
+                Cue {
+                    framing: prefix,
+                    text: rest.to_string(),
+                    timed: true,
+                }
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn srt_vtt_ass_lrc_and_txt_roundtrip_both_modes() {
+        let srt = PlainDoc::parse(
+            "1\r\n00:00:01,000 --> 00:00:02,000\r\nHello\r\n",
+            PlainKind::Srt,
+        );
+        let m = HashMap::from([(srt.segments()[0].id, "你好".into())]);
+        assert!(
+            srt.render(&m, OutputMode::Bilingual)
+                .contains("Hello\n你好")
+                && !srt.render(&m, OutputMode::Replace).contains("Hello")
+        );
+
+        let vtt = PlainDoc::parse(
+            "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n",
+            PlainKind::Vtt,
+        );
+        let out = vtt.render(
+            &HashMap::from([(vtt.segments()[0].id, "嗨".into())]),
+            OutputMode::Bilingual,
+        );
+        assert!(out.starts_with("WEBVTT\n\n") && out.contains("Hi\n嗨"));
+
+        let ass = PlainDoc::parse("[Events]\nFormat: Start, Text\nDialogue: 0:00:01,{\\an5}Line, with comma\nComment: 0:00:02,skip\n", PlainKind::Ass);
+        let segs = ass.segments();
+        assert_eq!(segs[0].text, "Line, with comma");
+        let out = ass.render(
+            &HashMap::from([(segs[0].id, "译文".into())]),
+            OutputMode::Bilingual,
+        );
+        assert!(
+            out.contains("Dialogue: 0:00:01,{\\an5}Line, with comma\\N译文")
+                && out.contains("Comment: 0:00:02,skip")
+        );
+
+        let lrc = PlainDoc::parse("[ti:Song]\n[00:01.00][00:02.00]Lyric\n", PlainKind::Lrc);
+        assert_eq!(
+            lrc.render(
+                &HashMap::from([(lrc.segments()[0].id, "歌词".into())]),
+                OutputMode::Bilingual
+            ),
+            "[ti:Song]\n[00:01.00][00:02.00]Lyric\n[00:01.00][00:02.00]歌词\n"
+        );
+
+        let txt = PlainDoc::parse("[header]\nHello\n\nWorld\n", PlainKind::Txt);
+        assert_eq!(
+            txt.render(
+                &HashMap::from([(txt.segments()[0].id, "你好".into())]),
+                OutputMode::Bilingual
+            ),
+            "[header]\nHello\n你好\n\nWorld\n"
+        );
+    }
+}

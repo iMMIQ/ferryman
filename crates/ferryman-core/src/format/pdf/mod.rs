@@ -1,90 +1,31 @@
-//! PDF backend (`.pdf`) — layout-preserving bilingual translation.
-//!
-//! PDF is a *page-description* format: text is placed as positioned glyph
-//! runs, paragraphs exist only visually, and editing text in place is
-//! impossible without re-typesetting everything after it. But unlike the
-//! other backends we don't have to throw the original pages away — figures,
-//! diagrams and vector art live in the very content streams we can read.
-//! This backend therefore **edits the original file**:
-//!
-//! 1. A custom [`pdf_extract::OutputDev`] collects every character with its
-//!    text-rendering matrix, so each *visual* line keeps its position, font
-//!    size and width. Characters are grouped into lines geometrically (same
-//!    baseline, no big gaps) and lines into **paragraphs** (previous line
-//!    full-width, same leading, flush left margin, dehyphenated) — a
-//!    sentence wrapped across three lines is one segment, exactly like a
-//!    docx paragraph. Paragraphs even continue across page breaks.
-//! 2. Each paragraph is translated [`Strategy::Independent`] — it is a
-//!    complete semantic unit, like epub/docx blocks.
-//! 3. [`Document::write`] reloads the original bytes with [`lopdf`] and
-//!    edits them in place:
-//!    - **bilingual**: after every original page a *translation page* of the
-//!      same size is inserted, drawing each paragraph's translation at the
-//!      mirrored position in gray (shrink-to-fit between paragraphs). The
-//!      original pages — figures included — are untouched.
-//!    - **replace**: each paragraph is covered by a background-colored rect
-//!      on its own page and the translation drawn in the same box.
-//!
-//! ## Scope (v1)
-//! Scanned PDFs without a text layer and encrypted PDFs fail with a clear
-//! error. Original text color is not recoverable (the extractor does not
-//! expose it) and is assumed near-black; backgrounds are assumed white.
-//! Rendering needs one CJK-capable OpenType font on disk — see
-//! [`PdfFont::shared`]; in the Docker images one is bundled/installed.
-//! The font is embedded as a CID/Type0 font (Identity-H), **subset to the
-//! glyphs actually drawn** (a full Noto CJK face is ~16 MB; a book needs a
-//! few hundred KB), with glyph ids from the font's own cmap plus a generated
-//! ToUnicode map and ActualText for logical text. Unicode shaping, bidi and
-//! grapheme-safe line breaking live in `pdf_text`; optional fallback fonts cover
-//! additional scripts. The primary face is shared per process.
+//! PDF backend: geometric paragraph extraction + krilla rendering merged into lopdf.
 
-use crate::format::{Document, OutputMode, Segment, SegmentId, Strategy};
-use anyhow::{anyhow, bail, Context, Result};
-use lopdf::{Object, ObjectId};
-use std::collections::{BTreeMap, HashMap};
+use crate::format::{Document, OutputMode, Segment, SegmentId};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use krilla::color::rgb;
+use krilla::geom::{PathBuilder, Point, Rect, Transform};
+use krilla::page::PageSettings;
+use krilla::paint::Fill;
+use krilla::surface::Surface;
+use lopdf::{Dictionary, Object, ObjectId, Stream};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-// ── style constants ─────────────────────────────────────────────────────────
-
-/// Translation font size relative to the paragraph's original size.
 const TR_SIZE_RATIO: f64 = 0.92;
-/// Translation line spacing, per font size.
 const TR_LEADING: f64 = 1.42;
-/// Smallest font size we are willing to shrink a translation to.
 const TR_MIN_SIZE: f64 = 4.5;
-/// Translation color on interleaved pages (matches epub's `.hy-zh` #3a3a3a).
-const TR_COLOR: (u8, u8, u8) = (58, 58, 58);
-/// Translation color in replace mode (near-black, like body text).
-const REPLACE_COLOR: (u8, u8, u8) = (17, 17, 17);
-/// Original-page marker color (a muted gray, matches epub's #8aa accent hue).
-const MARKER_COLOR: (u8, u8, u8) = (122, 136, 136);
-/// Font size of the `[p. N]` marker on translation pages.
-const MARKER_SIZE: f64 = 7.0;
-/// Ascent fraction used to map a baseline to the visual top of its line.
 const ASCENT: f64 = 0.82;
-/// Descent fraction used to map a baseline to the visual bottom of its line.
 const DESCENT: f64 = 0.24;
-/// Bottom margin assumed when fitting a page's last paragraph.
-const PAGE_BOTTOM_MARGIN: f64 = 22.0;
 
 mod extract;
-mod font;
-mod layout;
-mod render;
-mod sfnt;
-#[cfg(test)]
-mod tests;
 mod text;
-mod widths;
 
-use extract::{GeoCollector, MediaBoxGeo};
-pub use font::PdfFont;
-use layout::{build_paragraphs, merge_across_pages, page_cols, page_cols_if, PageCols, Para};
-use render::*;
-use widths::normalize_cid_widths;
-
-// ── document IR ─────────────────────────────────────────────────────────────
+use extract::{
+    build_paragraphs, merge_across_pages, normalize_cid_widths, page_cols, rot, GeoCollector,
+    MediaBoxGeo, PageCols, Para,
+};
+pub use text::PdfFont;
 
 struct PageData {
     media: MediaBoxGeo,
@@ -94,11 +35,8 @@ struct PageData {
 
 pub struct PdfDoc {
     fonts: text::Fonts,
-    /// Original file bytes; `write` re-parses them with lopdf and edits in
-    /// place, so the parsed form isn't held while translations are in flight.
     raw: Vec<u8>,
     pages: Vec<PageData>,
-    /// Dense [`SegmentId`] → (page index, paragraph index).
     seg_index: Vec<(usize, usize)>,
 }
 
@@ -115,82 +53,49 @@ impl PdfDoc {
         }
         normalize_cid_widths(&mut doc);
         let mut collector = GeoCollector::default();
-        // pdf-extract panics on some malformed PDFs; contain that to this file
-        // instead of the whole batch run.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pdf_extract::output_doc(&doc, &mut collector)
         }))
         .map_err(|p| {
-            let reason = p
+            let msg = p
                 .downcast_ref::<&str>()
-                .map(|s| s.to_string())
+                .map(|s| (*s).to_string())
                 .or_else(|| p.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "unknown".to_string());
+                .unwrap_or_else(|| "unknown".into());
             anyhow!(
-                "pdf extractor panicked while parsing {}: {reason}",
+                "pdf extractor panicked while parsing {}: {msg}",
                 path.display()
             )
         })?
         .map_err(|e| anyhow!("extract text from {}: {e}", path.display()))?;
 
-        let mut pages: Vec<(MediaBoxGeo, Vec<Para>)> = collector
+        let mut pages: Vec<_> = collector
             .pages
             .into_iter()
-            .map(|(media, lines)| {
-                if std::env::var_os("FERRYMAN_PDF_DEBUG").is_some() {
-                    let cols = page_cols(&lines);
-                    tracing::debug!(?media, ?cols, "pdf page geometry");
-                    for l in &lines {
-                        tracing::debug!(
-                            "  line y={:.1} x0={:.1} x1={:.1} size={:.1} gap={:.1} {:?}",
-                            l.y,
-                            l.x0,
-                            l.x1,
-                            l.size,
-                            l.max_gap,
-                            &l.text[..l.text.len().min(50)]
-                        );
-                    }
-                }
-                (media, build_paragraphs(lines))
-            })
+            .map(|(m, ls)| (m, build_paragraphs(ls)))
             .collect();
         merge_across_pages(&mut pages);
-
-        let mut any_text = false;
-        let mut page_data = Vec::with_capacity(pages.len());
-        let mut seg_index = Vec::new();
+        let (mut page_data, mut seg_index) = (Vec::with_capacity(pages.len()), Vec::new());
         for (media, paras) in pages {
-            let cols = page_cols_if(&paras).unwrap_or(PageCols {
+            let cols = page_cols(paras.iter().flat_map(|p| &p.lines)).unwrap_or(PageCols {
                 x0: media.0,
                 x1: media.2,
                 leading: 13.5,
             });
             for (pi, p) in paras.iter().enumerate() {
-                if p.translatable && !p.merged_up {
+                if p.translatable && p.merged_into.is_none() {
                     seg_index.push((page_data.len(), pi));
-                    any_text = true;
                 }
             }
             page_data.push(PageData { media, cols, paras });
         }
-        if !any_text {
-            bail!(
-                "no extractable text in {} (scanned/image-only PDF?)",
-                path.display()
-            );
-        }
-        // Resolve configured fallbacks before any translation requests. Broken
-        // font paths must not surface only after the document is translated.
-        let fonts = text::Fonts::new(PdfFont::shared()?.clone())?;
-        tracing::debug!(
-            pages = page_data.len(),
-            paragraphs = page_data.iter().map(|p| p.paras.len()).sum::<usize>(),
-            translatable = seg_index.len(),
-            "parsed pdf"
+        ensure!(
+            !seg_index.is_empty(),
+            "no extractable text in {} (scanned/image-only PDF?)",
+            path.display()
         );
-        Ok(PdfDoc {
-            fonts,
+        Ok(Self {
+            fonts: text::Fonts::new(PdfFont::shared()?.clone())?,
             raw,
             pages: page_data,
             seg_index,
@@ -220,201 +125,566 @@ impl Document for PdfDoc {
         out: &Path,
         mode: OutputMode,
     ) -> Result<()> {
-        // Dense segment id → (page, para) → translation text.
         let mut tr_by_para: HashMap<(usize, usize), &str> = HashMap::new();
         for (id, tr) in translations {
-            if let Some(&(p, x)) = self.seg_index.get(*id) {
-                let mut fragments = vec![(p, x)];
-                for (pi, page) in self.pages.iter().enumerate() {
-                    for (xi, para) in page.paras.iter().enumerate() {
-                        if para.merged_into == Some((p, x)) {
-                            fragments.push((pi, xi));
-                        }
+            let Some(&(p, x)) = self.seg_index.get(*id) else {
+                continue;
+            };
+            let mut frags = vec![(p, x)];
+            for (pi, pg) in self.pages.iter().enumerate() {
+                for (xi, para) in pg.paras.iter().enumerate() {
+                    if para.merged_into == Some((p, x)) {
+                        frags.push((pi, xi));
                     }
                 }
-                let weights: Vec<usize> = fragments
-                    .iter()
-                    .map(|&(pi, xi)| {
-                        self.pages[pi].paras[xi]
-                            .lines
-                            .iter()
-                            .map(|line| line.text.len())
-                            .sum::<usize>()
-                            .max(1)
-                    })
-                    .collect();
-                let pieces = split_page_translation(tr, &weights);
-                for (position, piece) in fragments.into_iter().zip(pieces) {
-                    tr_by_para.insert(position, piece);
-                }
             }
+            let weights: Vec<usize> = frags
+                .iter()
+                .map(|&(pi, xi)| {
+                    self.pages[pi].paras[xi]
+                        .lines
+                        .iter()
+                        .map(|l| l.text.len())
+                        .sum::<usize>()
+                        .max(1)
+                })
+                .collect();
+            tr_by_para.extend(frags.into_iter().zip(split_page_translation(tr, &weights)));
         }
 
-        let mut doc = lopdf::Document::load_mem(&self.raw).context("re-parse pdf for writing")?;
-        let fonts = &self.fonts;
         let mut layouts = HashMap::new();
-        for (&(page_index, para_index), &translation) in &tr_by_para {
-            let page = &self.pages[page_index];
-            let para = &page.paras[para_index];
-            let bottom = if mode == OutputMode::Replace {
+        for (&(pi, xi), &tr) in &tr_by_para {
+            let (pg, para) = (&self.pages[pi], &self.pages[pi].paras[xi]);
+            let bot = if mode == OutputMode::Replace {
                 para.bot
             } else {
-                page.paras
-                    .get(para_index + 1)
-                    .map(|next| next.top)
-                    .unwrap_or(page.media.1 + PAGE_BOTTOM_MARGIN)
+                pg.paras.get(xi + 1).map_or(pg.media.1 + 22.0, |n| n.top)
             };
             layouts.insert(
-                (page_index, para_index),
-                fonts.layout(
-                    translation,
-                    (page.cols.x1 - para.x0).max(para.size * 4.0),
-                    (para.top - bottom).max(para.size * 0.8),
+                (pi, xi),
+                self.fonts.layout(
+                    tr,
+                    (pg.cols.x1 - para.x0).max(para.size * 4.0),
+                    (para.top - bot).max(para.size * 0.8),
                     para.size * TR_SIZE_RATIO,
                 )?,
             );
         }
-        let markers: Vec<_> = (1..=self.pages.len())
-            .map(|page| fonts.shape(&format!("[p. {page}]")))
-            .collect::<Result<_>>()?;
-        let used = text::collect_used(
-            layouts
-                .values()
-                .flat_map(|layout| layout.lines.iter())
-                .chain(markers.iter()),
-            fonts.fonts.len(),
-        );
-        let mut embedded = BTreeMap::new();
-        for (index, (font, used)) in fonts.fonts.iter().zip(&used).enumerate() {
-            if used.is_empty() {
+
+        let (mut kdoc, mut rendered) = (krilla::Document::new(), Vec::new());
+        for (i, pg) in self.pages.iter().enumerate() {
+            if !pg
+                .paras
+                .iter()
+                .enumerate()
+                .any(|(xi, _)| layouts.contains_key(&(i, xi)))
+            {
                 continue;
             }
-            let face = ttf_parser::Face::parse(&font.standalone, 0)
-                .map_err(|error| anyhow!("parse PDF font: {error:?}"))?;
-            let (key, id, remap) = embed_font(&mut doc, font, &face, used, index);
-            embedded.insert(index, EmbeddedFont { key, id, remap });
-        }
-
-        let pages_in_order: Vec<ObjectId> = doc.get_pages().into_values().collect();
-        anyhow::ensure!(
-            pages_in_order.len() == self.pages.len(),
-            "page tree changed between open and write ({} vs {})",
-            pages_in_order.len(),
-            self.pages.len()
-        );
-
-        match mode {
-            OutputMode::Bilingual => {
-                // Find each original page's parent node first (new pages
-                // must point their /Parent at the node holding the original).
-                let mut parent_of: HashMap<ObjectId, ObjectId> = HashMap::new();
-                let root = doc
-                    .catalog()
-                    .and_then(|c| c.get(b"Pages"))
-                    .and_then(Object::as_reference)
-                    .context("page tree root")?;
-                walk_page_tree(&doc, root, &mut parent_of)?;
-
-                let mut insert_after: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
-                for (i, &page_id) in pages_in_order.iter().enumerate() {
-                    let page = &self.pages[i];
-                    let mut cb = ContentBuilder::new();
-                    for (xi, para) in page.paras.iter().enumerate() {
-                        let Some(layout) = layouts.get(&(i, xi)) else {
-                            continue;
-                        };
-                        draw_translation(&mut cb, para, layout, TR_COLOR, &embedded);
-                    }
-                    if cb.has_body {
-                        // Small centered marker so the mirrored page is
-                        // identifiable while scrolling.
-                        let marker = &markers[i];
-                        let (x, y) = (
-                            (page.media.0 + page.media.2) / 2.0 - marker.width * MARKER_SIZE / 2.0,
-                            page.media.3 - MARKER_SIZE * 1.4,
-                        );
-                        cb.shaped(x, y, MARKER_SIZE, 0.0, marker, MARKER_COLOR, &embedded);
-
-                        let rotate = doc
-                            .get_dictionary(page_id)
-                            .ok()
-                            .and_then(|d| inherited(&doc, d, b"Rotate").cloned())
-                            .and_then(|o| o.as_i64().ok());
-                        let new_id = make_translation_page(
-                            &mut doc,
-                            parent_of.get(&page_id).copied().unwrap_or(root),
-                            page.media,
-                            rotate,
-                            &embedded,
-                            cb.finish(),
-                        )?;
-                        insert_after.insert(page_id, vec![new_id]);
-                    }
-                }
-                splice_translation_pages(&mut doc, root, &insert_after)?;
-            }
-            OutputMode::Replace => {
-                for (i, &page_id) in pages_in_order.iter().enumerate() {
-                    let page = &self.pages[i];
-                    let mut cb = ContentBuilder::new();
-                    for (xi, para) in page.paras.iter().enumerate() {
-                        let Some(layout) = layouts.get(&(i, xi)) else {
-                            continue;
-                        };
-                        // Cover the original paragraph, then draw the
-                        // translation in the same box.
-                        cb.fill_rect(
-                            para.x0 - 1.0,
-                            para.bot - 1.0,
-                            para.x1 - para.x0 + 2.0,
-                            para.top - para.bot + 2.0,
-                        );
-                        draw_translation(&mut cb, para, layout, REPLACE_COLOR, &embedded);
-                    }
-                    if cb.has_body {
-                        doc.add_page_contents(page_id, cb.finish())?;
-                        for font in embedded.values() {
-                            add_font_to_page(&mut doc, page_id, &font.key, font.id)?;
+            let (llx, lly, urx, ury) = pg.media;
+            let mut kpage = kdoc.start_page_with(
+                PageSettings::from_wh((urx - llx).max(1.0) as f32, (ury - lly).max(1.0) as f32)
+                    .context("invalid page size")?,
+            );
+            let mut surface = kpage.surface();
+            let color = if mode == OutputMode::Replace {
+                (17, 17, 17)
+            } else {
+                (58, 58, 58)
+            };
+            for (xi, para) in pg.paras.iter().enumerate() {
+                let Some(layout) = layouts.get(&(i, xi)) else {
+                    continue;
+                };
+                let angle = para.lines[0].angle;
+                if mode == OutputMode::Replace {
+                    let (rx, ry) = rot(angle, para.x0 - 1.0, para.top + 1.0);
+                    let (kx, ky) = ((rx - llx) as f32, (ury - ry) as f32);
+                    if let Some(rect) = Rect::from_xywh(
+                        kx,
+                        ky,
+                        (para.x1 - para.x0 + 2.0).max(0.5) as f32,
+                        (para.top - para.bot + 2.0).max(0.5) as f32,
+                    ) {
+                        let mut pb = PathBuilder::new();
+                        pb.push_rect(rect);
+                        if let Some(path) = pb.finish() {
+                            surface.push_transform(&Transform::from_rotate_at(
+                                (-angle.to_degrees()) as f32,
+                                kx,
+                                ky,
+                            ));
+                            surface.set_fill(Some(fill_rgb((255, 255, 255))));
+                            surface.draw_path(&path);
+                            surface.pop();
                         }
                     }
                 }
+                let (mut rx, mut ry) = rot(angle, para.x0, para.top - layout.size * ASCENT);
+                for line in &layout.lines {
+                    draw_line(
+                        &mut surface,
+                        &self.fonts,
+                        pg.media,
+                        rx,
+                        ry,
+                        layout.size,
+                        angle,
+                        line,
+                        color,
+                    );
+                    let (dx, dy) = rot(angle, 0.0, -layout.size * TR_LEADING);
+                    (rx, ry) = (rx + dx, ry + dy);
+                }
             }
+            if mode == OutputMode::Bilingual {
+                let m = self.fonts.shape(&format!("[p. {}]", i + 1))?;
+                draw_line(
+                    &mut surface,
+                    &self.fonts,
+                    pg.media,
+                    (llx + urx) / 2.0 - m.width * 3.5,
+                    ury - 9.8,
+                    7.0,
+                    0.0,
+                    &m,
+                    (122, 136, 136),
+                );
+            }
+            surface.finish();
+            kpage.finish();
+            rendered.push(i);
         }
 
+        let mut doc = lopdf::Document::load_mem(&self.raw).context("re-parse pdf for writing")?;
+        if !rendered.is_empty() {
+            let kbytes = kdoc
+                .finish()
+                .map_err(|e| anyhow!("render translated pdf: {e:?}"))?;
+            let mut kpdf = lopdf::Document::load_mem(&kbytes).context("load krilla pdf")?;
+            let orig_pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
+            ensure!(
+                orig_pages.len() == self.pages.len(),
+                "page tree changed between open and write"
+            );
+            kpdf.renumber_objects_with(doc.max_id + 1);
+            let kpages: Vec<ObjectId> = kpdf.get_pages().into_values().collect();
+            let k_contents: Vec<Vec<u8>> = kpages
+                .iter()
+                .map(|&id| kpdf.get_page_content(id).unwrap_or_default())
+                .collect();
+            let skip = [
+                kpdf.trailer
+                    .get(b"Root")
+                    .ok()
+                    .and_then(|o| o.as_reference().ok()),
+                kpdf.catalog()
+                    .ok()
+                    .and_then(|c| c.get(b"Pages").ok())
+                    .and_then(|o| o.as_reference().ok()),
+            ];
+            for (id, obj) in kpdf.objects {
+                if !skip.contains(&Some(id)) {
+                    doc.objects.insert(id, obj);
+                }
+            }
+            doc.max_id = kpdf.max_id;
+
+            if mode == OutputMode::Bilingual {
+                let mut insert_after = HashMap::new();
+                for (idx, (&pi, &kid)) in rendered.iter().zip(&kpages).enumerate() {
+                    let orig = orig_pages[pi];
+                    let (llx, lly, urx, ury) = self.pages[pi].media;
+                    if llx.abs() > 1e-3 || lly.abs() > 1e-3 {
+                        let mut buf = format!("q 1 0 0 1 {llx:.2} {lly:.2} cm\n").into_bytes();
+                        buf.extend_from_slice(&k_contents[idx]);
+                        buf.extend_from_slice(b"\nQ\n");
+                        let mut st = Stream::new(Dictionary::new(), buf);
+                        let _ = st.compress();
+                        let cid = doc.add_object(st);
+                        doc.get_object_mut(kid)?
+                            .as_dict_mut()?
+                            .set("Contents", Object::Reference(cid));
+                    }
+                    let rotate = doc
+                        .get_dictionary(orig)
+                        .ok()
+                        .and_then(|d| inherited(&doc, d, b"Rotate").cloned())
+                        .and_then(|o| o.as_i64().ok());
+                    let dict = doc.get_object_mut(kid)?.as_dict_mut()?;
+                    dict.set(
+                        "MediaBox",
+                        vec![
+                            Object::Real(llx as f32),
+                            Object::Real(lly as f32),
+                            Object::Real(urx as f32),
+                            Object::Real(ury as f32),
+                        ],
+                    );
+                    if let Some(r) = rotate {
+                        dict.set("Rotate", r);
+                    }
+                    insert_after.insert(orig, kid);
+                }
+                let root = doc.catalog()?.get(b"Pages")?.as_reference()?;
+                splice_pages(&mut doc, root, &insert_after)?;
+            } else {
+                for (idx, (&pi, &kid)) in rendered.iter().zip(&kpages).enumerate() {
+                    let orig = orig_pages[pi];
+                    let (llx, lly, urx, ury) = self.pages[pi].media;
+                    let res = doc.get_dictionary(kid)?.get(b"Resources")?.clone();
+                    let (res, bytes) = prefix_font_keys(&doc, res, &k_contents[idx])?;
+                    let mut xdict = Dictionary::new();
+                    xdict.set("Type", "XObject");
+                    xdict.set("Subtype", "Form");
+                    xdict.set(
+                        "BBox",
+                        vec![
+                            0.into(),
+                            0.into(),
+                            Object::Real((urx - llx) as f32),
+                            Object::Real((ury - lly) as f32),
+                        ],
+                    );
+                    xdict.set("Resources", res);
+                    let mut xs = Stream::new(xdict, bytes);
+                    let _ = xs.compress();
+                    let xid = doc.add_object(xs);
+                    doc.objects.remove(&kid);
+                    attach_xobject(&mut doc, orig, "FerOverlay", xid)?;
+                    doc.add_page_contents(
+                        orig,
+                        format!("q 1 0 0 1 {llx:.2} {lly:.2} cm /FerOverlay Do Q\n").into_bytes(),
+                    )?;
+                }
+            }
+        }
         doc.save(out)
             .with_context(|| format!("write pdf {}", out.display()))?;
         Ok(())
     }
+}
 
-    fn strategy(&self) -> Strategy {
-        // Paragraphs are complete semantic units (like docx paragraphs and
-        // epub blocks): translate each on its own, no cross-segment flow to
-        // preserve.
-        Strategy::Independent
+fn fill_rgb((r, g, b): (u8, u8, u8)) -> Fill {
+    Fill {
+        paint: rgb::Color::new(r, g, b).into(),
+        ..Default::default()
     }
 }
 
-// Distribute a translated cross-page paragraph over its original page slots.
-// UAX #14 boundaries keep graphemes/words intact whenever a break is available.
+#[allow(clippy::too_many_arguments)]
+fn draw_line(
+    s: &mut Surface<'_>,
+    fonts: &text::Fonts,
+    media: MediaBoxGeo,
+    x: f64,
+    y: f64,
+    sz: f64,
+    angle: f64,
+    line: &text::Line,
+    color: (u8, u8, u8),
+) {
+    let (kx, ky) = ((x - media.0) as f32, (media.3 - y) as f32);
+    s.push_transform(&Transform::from_rotate_at(
+        (-angle.to_degrees()) as f32,
+        kx,
+        ky,
+    ));
+    s.set_fill(Some(fill_rgb(color)));
+    let mut adv = 0.0;
+    for p in &line.pieces {
+        if !p.glyphs.is_empty() {
+            s.draw_glyphs(
+                Point::from_xy(kx + (adv * sz) as f32, ky),
+                &p.glyphs,
+                fonts.fonts[p.font].krilla.clone(),
+                &p.text,
+                sz as f32,
+                false,
+            );
+        }
+        adv += p.width;
+    }
+    s.pop();
+}
+
+fn resolve_dict(doc: &lopdf::Document, obj: &Object) -> Option<Dictionary> {
+    match obj {
+        Object::Reference(id) => doc.get_dictionary(*id).ok().cloned(),
+        Object::Dictionary(d) => Some(d.clone()),
+        _ => None,
+    }
+}
+
+fn inherited<'a>(
+    doc: &'a lopdf::Document,
+    mut dict: &'a Dictionary,
+    key: &[u8],
+) -> Option<&'a Object> {
+    loop {
+        if let Ok(v) = dict.get(key) {
+            return Some(v);
+        }
+        dict = doc
+            .get_dictionary(dict.get(b"Parent").and_then(Object::as_reference).ok()?)
+            .ok()?;
+    }
+}
+
+fn splice_pages(
+    doc: &mut lopdf::Document,
+    node_id: ObjectId,
+    after: &HashMap<ObjectId, ObjectId>,
+) -> Result<usize> {
+    let kids = doc
+        .get_dictionary(node_id)?
+        .get(b"Kids")?
+        .as_array()?
+        .clone();
+    let (mut new_kids, mut count) = (Vec::with_capacity(kids.len()), 0usize);
+    for kid in kids {
+        let id = kid.as_reference()?;
+        let is_pages = doc
+            .get_dictionary(id)
+            .ok()
+            .and_then(|d| d.get(b"Type").ok())
+            .and_then(|o| o.as_name().ok())
+            == Some(b"Pages");
+        new_kids.push(kid);
+        if is_pages {
+            count += splice_pages(doc, id, after)?;
+        } else {
+            count += 1;
+            if let Some(&new_id) = after.get(&id) {
+                doc.get_object_mut(new_id)?
+                    .as_dict_mut()?
+                    .set("Parent", Object::Reference(node_id));
+                new_kids.push(Object::Reference(new_id));
+                count += 1;
+            }
+        }
+    }
+    let node = doc.get_object_mut(node_id)?.as_dict_mut()?;
+    node.set("Kids", Object::Array(new_kids));
+    node.set("Count", count as i64);
+    Ok(count)
+}
+
+fn prefix_font_keys(
+    doc: &lopdf::Document,
+    resources: Object,
+    stream: &[u8],
+) -> Result<(Object, Vec<u8>)> {
+    let Some(mut res) = resolve_dict(doc, &resources) else {
+        return Ok((resources, stream.to_vec()));
+    };
+    if let Some(fdict) = res.get(b"Font").ok().and_then(|o| resolve_dict(doc, o)) {
+        let mut renamed = Dictionary::new();
+        for (k, v) in fdict {
+            renamed.set([b"Fer_".as_slice(), &k].concat(), v);
+        }
+        res.set("Font", Object::Dictionary(renamed));
+    }
+    let mut content = lopdf::content::Content::decode(stream)?;
+    for op in &mut content.operations {
+        if op.operator == "Tf" {
+            if let Some(Object::Name(name)) = op.operands.first_mut() {
+                *name = [b"Fer_".as_slice(), name.as_slice()].concat();
+            }
+        }
+    }
+    Ok((Object::Dictionary(res), content.encode()?))
+}
+
+fn ensure_dict_ref(
+    doc: &mut lopdf::Document,
+    owner: ObjectId,
+    key: &[u8],
+    fallback: Option<Dictionary>,
+) -> Result<ObjectId> {
+    match doc.get_dictionary(owner)?.get(key).ok().cloned() {
+        Some(Object::Reference(r)) => Ok(r),
+        other => {
+            let base = other
+                .and_then(|o| o.as_dict().ok().cloned())
+                .or(fallback)
+                .unwrap_or_default();
+            let id = doc.add_object(Object::Dictionary(base));
+            doc.get_object_mut(owner)?
+                .as_dict_mut()?
+                .set(key, Object::Reference(id));
+            Ok(id)
+        }
+    }
+}
+
+fn attach_xobject(
+    doc: &mut lopdf::Document,
+    page_id: ObjectId,
+    key: &str,
+    xobj_id: ObjectId,
+) -> Result<()> {
+    let inh = inherited(doc, doc.get_dictionary(page_id)?, b"Resources")
+        .and_then(|o| resolve_dict(doc, o));
+    let res_id = ensure_dict_ref(doc, page_id, b"Resources", inh)?;
+    let xdict_id = ensure_dict_ref(doc, res_id, b"XObject", None)?;
+    doc.get_object_mut(xdict_id)?
+        .as_dict_mut()?
+        .set(key, Object::Reference(xobj_id));
+    Ok(())
+}
+
 fn split_page_translation<'a>(text: &'a str, weights: &[usize]) -> Vec<&'a str> {
     let total: usize = weights.iter().sum();
-    let mut cumulative = 0;
-    let mut start = 0;
-    let mut pieces = Vec::new();
-    for (index, weight) in weights.iter().enumerate() {
-        cumulative += weight;
-        let end = if index + 1 == weights.len() {
+    let (mut cum, mut start, mut out) = (0, 0, Vec::with_capacity(weights.len()));
+    for (i, &w) in weights.iter().enumerate() {
+        cum += w;
+        let end = if i + 1 == weights.len() {
             text.len()
         } else {
-            let target = text.len().saturating_mul(cumulative) / total.max(1);
+            let target = text.len().saturating_mul(cum) / total.max(1);
             unicode_linebreak::linebreaks(text)
-                .map(|(end, _)| end)
-                .filter(|&end| end >= start)
-                .min_by_key(|&end| end.abs_diff(target))
+                .map(|(e, _)| e)
+                .filter(|&e| e >= start)
+                .min_by_key(|&e| e.abs_diff(target))
                 .unwrap_or(text.len())
         };
-        pieces.push(text[start..end].trim());
+        out.push(text[start..end].trim());
         start = end;
     }
-    pieces
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestLine<'a> = (f32, f32, f32, &'a str);
+    type TestPage<'a> = (f32, f32, &'a [TestLine<'a>]);
+
+    fn make_pdf(pages: &[TestPage<'_>]) -> Vec<u8> {
+        let font = PdfFont::shared().unwrap().krilla.clone();
+        let mut doc = krilla::Document::new();
+        for &(w, h, lines) in pages {
+            let mut page = doc.start_page_with(PageSettings::from_wh(w, h).unwrap());
+            let mut s = page.surface();
+            for &(x, y, sz, txt) in lines {
+                s.draw_text(
+                    Point::from_xy(x, y),
+                    font.clone(),
+                    sz,
+                    txt,
+                    false,
+                    krilla::text::TextDirection::Auto,
+                );
+            }
+            s.finish();
+            page.finish();
+        }
+        doc.finish().unwrap()
+    }
+
+    #[test]
+    fn normalize_wrap_and_paragraph_reconstruction() {
+        assert_eq!(
+            extract::normalize_line("ﬁghting\u{00A0}ﬂow . . . . . 12"),
+            ("fighting flow 12".into(), true)
+        );
+        assert_eq!(
+            extract::normalize_line("a   b\u{00AD}c"),
+            ("a bc".into(), false)
+        );
+        assert_eq!(
+            text::wrap("alpha beta gamma", 10.0, |s| Ok(s.chars().count() as f64)).unwrap(),
+            vec!["alpha beta", "gamma"]
+        );
+        assert_eq!(extract::join_lines("hyphen-", "ated"), "hyphenated");
+    }
+
+    #[test]
+    fn bilingual_replace_multipage_and_unicode_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("in.pdf");
+        fs::write(
+            &src,
+            make_pdf(&[
+                (
+                    400.0,
+                    500.0,
+                    &[
+                        (40.0, 60.0, 11.0, "First page continuation line here"),
+                        (40.0, 110.0, 11.0, "Second paragraph."),
+                    ],
+                ),
+                (400.0, 500.0, &[(40.0, 60.0, 11.0, "Second page text.")]),
+            ]),
+        )
+        .unwrap();
+        for mode in [OutputMode::Bilingual, OutputMode::Replace] {
+            let out = dir.path().join(format!("{mode:?}.pdf"));
+            let mut pdf = PdfDoc::open(&src).unwrap();
+            assert_eq!(pdf.segments().len(), 3);
+            pdf.write(
+                &[
+                    (0, "第一段中文译文。".into()),
+                    (1, "مرحبا بالعالم".into()),
+                    (2, "第二页译文。".into()),
+                ],
+                &out,
+                mode,
+            )
+            .unwrap();
+            let bytes = fs::read(&out).unwrap();
+            assert_eq!(
+                lopdf::Document::load_mem(&bytes).unwrap().get_pages().len(),
+                if mode == OutputMode::Bilingual { 4 } else { 2 }
+            );
+            let extracted = pdf_extract::extract_text_from_mem(&bytes).unwrap();
+            assert!(
+                extracted.contains("第一段中文译文") && extracted.contains("第二页译文"),
+                "{extracted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn three_page_continuation_and_inherited_resources_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("cont.pdf");
+        fs::write(
+            &src,
+            make_pdf(&[
+                (
+                    600.0,
+                    800.0,
+                    &[(50.0, 60.0, 12.0, "First page continuation")],
+                ),
+                (
+                    600.0,
+                    800.0,
+                    &[(50.0, 60.0, 12.0, "Second page continuation")],
+                ),
+                (
+                    600.0,
+                    800.0,
+                    &[(50.0, 60.0, 12.0, "Third page continuation")],
+                ),
+            ]),
+        )
+        .unwrap();
+        let mut pdf = PdfDoc::open(&src).unwrap();
+        assert_eq!(pdf.segments().len(), 1);
+        let out = dir.path().join("cont.out.pdf");
+        pdf.write(
+            &[(0, "第一页。第二页。第三页。".into())],
+            &out,
+            OutputMode::Replace,
+        )
+        .unwrap();
+        let extracted = pdf_extract::extract_text_from_mem(&fs::read(&out).unwrap()).unwrap();
+        assert!(
+            extracted.contains("第一页") && extracted.contains("第三页"),
+            "{extracted:?}"
+        );
+    }
 }

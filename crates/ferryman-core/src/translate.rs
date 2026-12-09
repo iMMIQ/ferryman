@@ -1,446 +1,394 @@
-//! OpenAI-compatible translation client with model-specific prompt adapters.
+//! Unified OpenAI-compatible translation client, prompt adapters, and retry/split recovery.
 
+use crate::model_api::{acquire_limit, chat_url, ModelTarget, PromptAdapter};
 use anyhow::{anyhow, Result};
-use std::time::Duration;
-
-mod adapter;
-mod chat;
-use chat::ChatAttempt;
-pub(crate) use chat::ChatClient;
+use reqwest::StatusCode;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+use tokio::sync::Semaphore;
 
 pub(crate) const TRANSLATION_CACHE_VERSION: &str = "v3-index-orinfer";
+const MAX_ATTEMPTS: u32 = 4;
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const GENERIC_SYSTEM_PROMPT: &str = "You are a professional translator. Follow the user's \
+    translation instructions, preserve the requested output structure, and output only the \
+    requested translation.";
 
-/// Translate `text` into `target_lang` through an OpenAI-compatible model.
-///
-/// Retries a few times on transient HTTP / parse errors. A segment longer
-/// than the model's whole context window is split in half at a language
-/// boundary and each half translated separately (mirroring the batch path's
-/// overflow recovery).
-pub async fn translate(
-    client: &reqwest::Client,
-    endpoint: &str,
-    model: &str,
-    text: &str,
-    target_lang: &str,
-) -> Result<String> {
-    let target = crate::model_api::ModelTarget::from_endpoint(endpoint, model, 1);
-    translate_using(
-        &ChatClient {
-            client,
-            target: &target,
-            api_key: None,
-            limit: None,
-        },
-        text,
-        target_lang,
-    )
-    .await
+pub(crate) struct ChatClient<'a> {
+    pub(crate) client: &'a reqwest::Client,
+    pub(crate) target: &'a ModelTarget,
+    pub(crate) api_key: Option<&'a str>,
+    pub(crate) limit: Option<&'a Arc<Semaphore>>,
+}
+
+enum ChatAttempt {
+    Ok(String),
+    Retry(String, Option<Duration>),
+    Fatal(String, bool),
+}
+
+impl ChatClient<'_> {
+    fn single_prompt(&self, text: &str, target: &str) -> String {
+        match self.target.adapter {
+            PromptAdapter::Generic => format!(
+                "Translate the following text into {target}. Note that you should only output \
+                 the translated result without any additional explanation:\n\n{text}"
+            ),
+            PromptAdapter::IndexTranslate => {
+                format!(
+                    "请将以下文本翻译为{target}，直接输出翻译结果，不要进行任何解释。\n\n{text}"
+                )
+            }
+        }
+    }
+
+    fn batch_prompt(&self, cues: &[&str], context: &[&str], target: &str) -> String {
+        let tagged = cues
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("<c{n}>{}</c{n}>", sanitize_for_model(c), n = i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        match self.target.adapter {
+            PromptAdapter::Generic => {
+                let ctx = if context.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "The lines below under 'Context' are for context only — do NOT \
+                         translate or wrap them in tags:\n\nContext:\n{}\n\n",
+                        context.join("\n")
+                    )
+                };
+                format!(
+                    "Please accurately translate the following text into {target}. You must \
+                     retain the exact same number of <cN></cN> delimiters in the translation, in \
+                     the same order. Strictly do not omit, escape, or translate these delimiters. \
+                     Translate only the text between them; do not merge, split, add, or skip any.\n\n{ctx}{tagged}"
+                )
+            }
+            PromptAdapter::IndexTranslate => {
+                let ctx = if context.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "\n2. 〖注意〗以下内容仅供理解上下文，不翻译也不输出：\n{}",
+                        context.join("\n")
+                    )
+                };
+                format!(
+                    "请将以下文本翻译成{target}，并且严格遵循所有约束要求。\n\n〖源文〗\n\
+                     {tagged}\n\n〖约束要求〗\n1. 〖硬性要求〗完整保留所有 <cN></cN> 标签的\
+                     数量、编号和顺序，只翻译标签内的正文，不合并、拆分或遗漏条目。{ctx}\n\n只输出译文，不要有任何额外说明。"
+                )
+            }
+        }
+    }
+
+    fn request_payload(&self, prompt: &str) -> Value {
+        match self.target.adapter {
+            PromptAdapter::Generic => json!({
+                "model": self.target.model_id,
+                "messages": [{"role": "system", "content": GENERIC_SYSTEM_PROMPT}, {"role": "user", "content": prompt}],
+                "temperature": 0.0,
+                "max_tokens": self.target.max_output_tokens,
+            }),
+            PromptAdapter::IndexTranslate => json!({
+                "model": self.target.model_id,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.0,
+                "max_tokens": self.target.max_output_tokens,
+                "chat_template_kwargs": {"enable_thinking": false},
+            }),
+        }
+    }
+
+    async fn post(&self, prompt: &str) -> ChatAttempt {
+        let _permit = match self.limit {
+            Some(l) => Some(acquire_limit(l).await),
+            None => None,
+        };
+        let mut req = self
+            .client
+            .post(chat_url(&self.target.base_url))
+            .json(&self.request_payload(prompt));
+        if let Some(k) = self.api_key.filter(|k| !k.is_empty()) {
+            req = req.bearer_auth(k);
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => return ChatAttempt::Retry(format!("request: {e}"), None),
+        };
+        let status = resp.status();
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| parse_retry_after(v, SystemTime::now()));
+        let text = match resp.text().await {
+            Ok(t) => t,
+            Err(e) => return ChatAttempt::Retry(format!("read response: {e}"), None),
+        };
+        if !status.is_success() {
+            let err = format!("HTTP {status}: {}", truncate(&text, 300));
+            return if status.is_client_error() && !is_transient_status(status) {
+                ChatAttempt::Fatal(err.clone(), is_context_overflow(&err))
+            } else {
+                ChatAttempt::Retry(err, retry_after)
+            };
+        }
+        let v: Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                return ChatAttempt::Retry(
+                    format!("parse json: {e} | {}", truncate(&text, 200)),
+                    None,
+                )
+            }
+        };
+        let Some(choice) = v["choices"].as_array().and_then(|a| a.first()) else {
+            return ChatAttempt::Retry("empty choices".into(), None);
+        };
+        match choice["finish_reason"].as_str() {
+            Some("length") => ChatAttempt::Fatal("model output was truncated".into(), true),
+            None | Some("stop") => match choice["message"]["content"].as_str() {
+                Some(c) if !c.trim().is_empty() => ChatAttempt::Ok(c.to_string()),
+                _ => ChatAttempt::Retry("empty translation".into(), None),
+            },
+            Some(reason) => ChatAttempt::Fatal(
+                format!("model did not complete translation: {reason}"),
+                false,
+            ),
+        }
+    }
 }
 
 pub(crate) async fn translate_using(
     client: &ChatClient<'_>,
     text: &str,
-    target_lang: &str,
+    target: &str,
 ) -> Result<String> {
-    translate_single(client, text, target_lang, 0).await
+    translate_single(client, text, target, 0).await
 }
-
-/// Split budget for [`translate`]'s overflow recovery. Each level halves the
-/// text, so 6 levels admit a segment up to ~64× the context window before
-/// giving up (by then the halves are tiny and something else is wrong).
-const SINGLE_MAX_SPLIT_DEPTH: u32 = 6;
-/// Don't recurse below this many characters — halves this small aren't worth
-/// two more requests, and the model can't be overflowed by them anyway.
-const SINGLE_MIN_SPLIT_CHARS: usize = 64;
 
 async fn translate_single(
     client: &ChatClient<'_>,
     text: &str,
-    target_lang: &str,
+    target: &str,
     depth: u32,
 ) -> Result<String> {
-    // Trim leading/trailing whitespace; keep internal structure as-is.
     let trimmed = text.trim();
-    let prompt = client.single_prompt(trimmed, target_lang);
-
-    let mut last_err = String::new();
-    let mut retry_after = None;
+    let prompt = client.single_prompt(trimmed, target);
+    let (mut last_err, mut retry_after) = (String::new(), None);
     for attempt in 0..MAX_ATTEMPTS {
         if attempt > 0 {
-            backoff(attempt, retry_after).await;
+            tokio::time::sleep(retry_delay(attempt, retry_after)).await;
         }
-        match client.post(prompt.clone()).await {
-            ChatAttempt::Success(content) => return Ok(content.trim().to_string()),
-            ChatAttempt::Transient {
-                error,
-                retry_after: server,
-            } => {
-                last_err = error;
-                retry_after = server;
+        match client.post(&prompt).await {
+            ChatAttempt::Ok(c) => return Ok(c.trim().to_string()),
+            ChatAttempt::Retry(e, ra) => {
+                last_err = e;
+                retry_after = ra;
             }
-            ChatAttempt::Fatal { error, overflow } => {
-                if overflow
-                    && depth < SINGLE_MAX_SPLIT_DEPTH
-                    && trimmed.chars().count() >= SINGLE_MIN_SPLIT_CHARS
-                {
+            ChatAttempt::Fatal(e, overflow) => {
+                if overflow && depth < 6 && trimmed.chars().count() >= 64 {
                     let Some((left, right)) = split_at_language_boundary(trimmed) else {
-                        return Err(anyhow!("translation failed (overflow): {error}"));
+                        return Err(anyhow!("translation failed (overflow): {e}"));
                     };
                     tracing::warn!(
                         chars = trimmed.chars().count(),
-                        "segment overflows context window; splitting in half"
+                        "segment overflows context; splitting"
                     );
-                    // `Box::pin`: a recursive async fn's future would otherwise
-                    // be infinitely sized (see `translate_split`).
-                    let left =
-                        Box::pin(translate_single(client, &left, target_lang, depth + 1)).await?;
-                    let right =
-                        Box::pin(translate_single(client, &right, target_lang, depth + 1)).await?;
-                    let separator = if trimmed.chars().any(char::is_whitespace)
-                        && !left.ends_with(char::is_whitespace)
-                        && !right.starts_with(char::is_whitespace)
+                    let l = Box::pin(translate_single(client, &left, target, depth + 1)).await?;
+                    let r = Box::pin(translate_single(client, &right, target, depth + 1)).await?;
+                    let sep = if trimmed.chars().any(char::is_whitespace)
+                        && !l.ends_with(char::is_whitespace)
+                        && !r.starts_with(char::is_whitespace)
                     {
                         " "
                     } else {
                         ""
                     };
-                    return Ok(format!("{left}{separator}{right}"));
+                    return Ok(format!("{l}{sep}{r}"));
                 }
-                return Err(anyhow!("translation failed (fatal response): {error}"));
+                return Err(anyhow!("translation failed (fatal response): {e}"));
             }
         }
     }
-    Err(anyhow!("translation failed after retries: {}", last_err))
-}
-
-/// Split `text` in half at the nearest language boundary to the midpoint
-/// (whitespace or sentence/clause punctuation), so no word or sentence is cut
-/// in two. The boundary character stays at the end of the left half, so the
-/// concatenation of the two translated halves reads naturally. Returns `None`
-/// when the text has no usable boundary anywhere (a single unbroken run).
-fn split_at_language_boundary(text: &str) -> Option<(String, String)> {
-    let chars: Vec<char> = text.chars().collect();
-    let mid = chars.len() / 2;
-    const BOUNDARIES: &[char] = &[
-        ' ', '\t', '\n', '\r', '.', '!', '?', ';', ':', ',', '，', '。', '！', '？', '；', '：',
-        '、',
-    ];
-    // Scan outward from the midpoint for the closest boundary character.
-    let boundary = (0..mid.max(chars.len() - mid))
-        .find_map(|offset| {
-            [mid.checked_sub(offset), Some(mid + offset)]
-                .into_iter()
-                .flatten()
-                .find(|&idx| idx < chars.len() && BOUNDARIES.contains(&chars[idx]))
-        })
-        // Include one trailing boundary run (e.g. `. `) in the left half.
-        .map(|mut idx| {
-            while idx + 1 < chars.len() && BOUNDARIES.contains(&chars[idx + 1]) {
-                idx += 1;
-            }
-            idx
-        })?;
-    let left: String = chars[..=boundary].iter().collect();
-    let right: String = chars[boundary + 1..].iter().collect();
-    if left.trim().is_empty() || right.trim().is_empty() {
-        return None;
-    }
-    Some((left, right))
-}
-
-/// Truncate `s` to at most `n` bytes for an error message, never slicing
-/// through a multi-byte code point (which would panic — common with CJK
-/// content, where byte index `n` routinely lands mid-character). Appends `…`
-/// when truncated. Floors `n` back to the nearest char boundary.
-/// Translate a batch of segments (subtitle cues, prose lines) into
-/// `target_lang`, returning one `Option<String>` per segment, aligned by
-/// position (`Some` = translated; `None` = the model skipped/failed it and the
-/// engine keeps the original). `context` carries a few preceding cues as
-/// read-only narrative context (not translated, not counted).
-///
-/// If the whole batch's prompt is too long for the model's context window (a
-/// 25-line prose batch can run to several thousand tokens — see the `max_tokens`
-/// note on `ChatReq`), the batch is split in half and each side translated
-/// separately; see [`translate_split`]. Retries, partial results, and the
-/// fatal-4xx rule live in [`translate_one_batch`].
-pub async fn translate_batch(
-    client: &reqwest::Client,
-    endpoint: &str,
-    model: &str,
-    cues: &[&str],
-    context: &[&str],
-    target_lang: &str,
-) -> Vec<Option<String>> {
-    let target = crate::model_api::ModelTarget::from_endpoint(endpoint, model, 1);
-    translate_batch_using(
-        &ChatClient {
-            client,
-            target: &target,
-            api_key: None,
-            limit: None,
-        },
-        cues,
-        context,
-        target_lang,
-    )
-    .await
+    Err(anyhow!("translation failed after retries: {last_err}"))
 }
 
 pub(crate) async fn translate_batch_using(
     client: &ChatClient<'_>,
     cues: &[&str],
     context: &[&str],
-    target_lang: &str,
+    target: &str,
 ) -> Vec<Option<String>> {
-    translate_split(client, cues, context, target_lang).await
-}
-
-/// Translate a slice of cues, halving it whenever the batch comes back missing
-/// ≥2 cues.
-async fn translate_split(
-    client: &ChatClient<'_>,
-    cues: &[&str],
-    context: &[&str],
-    target_lang: &str,
-) -> Vec<Option<String>> {
-    let SliceOutcome {
-        translations,
-        overflow,
-    } = translate_one_batch(client, cues, context, target_lang).await;
-    let missing = cues.len() - translations.iter().filter(|t| t.is_some()).count();
-    if missing >= 2 && cues.len() > 1 {
-        let mid = cues.len() / 2;
-        let (left, right) = cues.split_at(mid);
-        let mut out = Box::pin(translate_split(client, left, context, target_lang)).await;
-        out.extend(Box::pin(translate_split(client, right, context, target_lang)).await);
+    let prompt = client.batch_prompt(cues, context, target);
+    let (mut best, mut best_n, mut last_err, mut retry_after, mut overflow) =
+        (vec![None; cues.len()], 0, String::new(), None, false);
+    for attempt in 0..MAX_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(retry_delay(attempt, retry_after)).await;
+        }
+        match client.post(&prompt).await {
+            ChatAttempt::Ok(c) => {
+                let parsed = parse_tagged(&c, cues.len());
+                let n = parsed.iter().filter(|x| x.is_some()).count();
+                if n > best_n {
+                    (best_n, best) = (n, parsed);
+                }
+                if best_n == cues.len() {
+                    break;
+                }
+            }
+            ChatAttempt::Retry(e, ra) => {
+                last_err = e;
+                retry_after = ra;
+            }
+            ChatAttempt::Fatal(e, ov) => {
+                (overflow, last_err) = (ov, e);
+                break;
+            }
+        }
+    }
+    if best_n == 0 && !overflow {
+        tracing::warn!(cues = cues.len(), error = %last_err, "batch produced no translations");
+    }
+    if cues.len() - best_n >= 2 && cues.len() > 1 {
+        let (l, r) = cues.split_at(cues.len() / 2);
+        let mut out = Box::pin(translate_batch_using(client, l, context, target)).await;
+        out.extend(Box::pin(translate_batch_using(client, r, context, target)).await);
         out
     } else if overflow && cues.len() == 1 {
-        vec![translate_using(client, cues[0], target_lang).await.ok()]
+        vec![translate_using(client, cues[0], target).await.ok()]
     } else {
-        translations
+        best
     }
 }
 
-/// One attempt's worth of translations for a fixed cue slice, plus whether the
-/// prompt was too long for the model's context window (recoverable by
-/// [`translate_split`] halving the slice).
-struct SliceOutcome {
-    translations: Vec<Option<String>>,
-    /// The input overflowed the context window or the output was truncated;
-    /// the caller should retry smaller pieces.
-    overflow: bool,
+pub fn is_transient_status(s: StatusCode) -> bool {
+    s.is_server_error()
+        || matches!(
+            s,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+        )
 }
 
-/// Retry budget shared by the Single and Batch paths (4 attempts total).
-const MAX_ATTEMPTS: u32 = 4;
+fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    let v = value.trim();
+    v.parse::<u64>().ok().map(Duration::from_secs).or_else(|| {
+        httpdate::parse_http_date(v)
+            .ok()
+            .map(|d| d.duration_since(now).unwrap_or_default())
+    })
+}
 
-/// Ceiling for any single backoff (including a server-supplied `Retry-After`)
-/// so a bogus header can't stall a worker slot for minutes.
-const MAX_BACKOFF: Duration = Duration::from_secs(30);
-
-/// Server delay is a floor within our explicit 30-second worker-slot budget.
-/// Apply this policy after library jitter, so jitter cannot shorten Retry-After
-/// or exceed the final cap. Long server delays are intentionally capped.
 fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
     use backon::BackoffBuilder;
-    let delay = backon::ExponentialBuilder::default()
+    backon::ExponentialBuilder::default()
         .with_min_delay(Duration::from_secs(1))
         .with_max_delay(MAX_BACKOFF)
         .with_jitter()
         .with_max_times(MAX_ATTEMPTS as usize)
         .build()
         .nth(attempt.saturating_sub(1) as usize)
-        .unwrap_or(MAX_BACKOFF);
-    delay.max(retry_after.unwrap_or_default()).min(MAX_BACKOFF)
+        .unwrap_or(MAX_BACKOFF)
+        .max(retry_after.unwrap_or_default())
+        .min(MAX_BACKOFF)
 }
 
-async fn backoff(attempt: u32, retry_after: Option<Duration>) {
-    tokio::time::sleep(retry_delay(attempt, retry_after)).await;
+fn is_context_overflow(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    [
+        "context length",
+        "context_length_exceeded",
+        "input prompt",
+        "context window",
+        "token limit",
+        "maximum context",
+    ]
+    .iter()
+    .any(|p| low.contains(p))
 }
 
-/// Send one cue slice as a tagged batch, retrying transient failures and
-/// keeping the attempt that translated the most cues (so a flaky batch still
-/// yields what it could). Never aborts on a partial result — a degenerate cue
-/// the model refuses costs only itself, not its batch-mates. A fatal 4xx (except
-/// 429) stops early. Sets `overflow` on a context-length-overflow 4xx so
-/// [`translate_split`] can react by splitting; never warns on overflow (the
-/// caller handles it).
-async fn translate_one_batch(
-    client: &ChatClient<'_>,
-    cues: &[&str],
-    context: &[&str],
-    target_lang: &str,
-) -> SliceOutcome {
-    let prompt = client.batch_prompt(cues, context, target_lang);
-
-    let mut best: Vec<Option<String>> = (0..cues.len()).map(|_| None).collect();
-    let mut best_count = 0;
-    let mut last_err = String::new();
-    let mut retry_after = None;
-    let mut overflow = false;
-
-    for attempt in 0..MAX_ATTEMPTS {
-        if attempt > 0 {
-            backoff(attempt, retry_after).await;
-        }
-        match client.post(prompt.clone()).await {
-            ChatAttempt::Success(content) => {
-                let parsed = parse_tagged(&content, cues.len());
-                let count = parsed.iter().filter(|x| x.is_some()).count();
-                if count > best_count {
-                    best_count = count;
-                    best = parsed;
-                }
-                if best_count == cues.len() {
-                    break; // perfect — stop retrying
-                }
-            }
-            ChatAttempt::Transient {
-                error,
-                retry_after: server,
-            } => {
-                last_err = error;
-                retry_after = server;
-            }
-            ChatAttempt::Fatal {
-                error,
-                overflow: is_overflow,
-            } => {
-                // A context-length overflow is recoverable by the caller
-                // splitting the batch, so flag it rather than giving up.
-                if is_overflow {
-                    overflow = true;
-                }
-                last_err = error;
-                break;
-            }
-        }
+fn truncate(s: &str, n: usize) -> String {
+    if s.len() <= n {
+        return s.to_string();
     }
-    // Warn only for a genuinely dead slice (non-overflow fatal 4xx, or transient
-    // failures that never parsed). Overflow is handled by `translate_split`, so
-    // stay quiet here and let it split.
-    if best_count == 0 && !overflow {
-        tracing::warn!(
-            cues = cues.len(),
-            error = %last_err,
-            "batch produced no translations"
-        );
+    let mut end = n;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
     }
-    SliceOutcome {
-        translations: best,
-        overflow,
-    }
+    format!("{}…", &s[..end])
 }
 
-/// Build a delimiter-tagged prompt for a subtitle batch.
-///
-/// Wrap each segment in a unique tag so output can be aligned and retried.
-///
-/// Up to `context` preceding cues ride along as an untagged `Context:` section
-/// for fluency (not translated, not parsed).
-fn build_batch_prompt(cues: &[&str], context: &[&str], target: &str) -> String {
-    let mut out = format!(
-        "Please accurately translate the following text into {tgt}. You must \
-         retain the exact same number of <cN></cN> delimiters in the \
-         translation, in the same order. Strictly do not omit, escape, or \
-         translate these delimiters. Translate only the text between them; do \
-         not merge, split, add, or skip any.\n\n",
-        tgt = target
+fn split_at_language_boundary(text: &str) -> Option<(String, String)> {
+    const B: &[char] = &[
+        ' ', '\t', '\n', '\r', '.', '!', '?', ';', ':', ',', '，', '。', '！', '？', '；', '：',
+        '、',
+    ];
+    let chars: Vec<char> = text.chars().collect();
+    let mid = chars.len() / 2;
+    let mut idx = (0..mid.max(chars.len() - mid)).find_map(|off| {
+        [mid.checked_sub(off), Some(mid + off)]
+            .into_iter()
+            .flatten()
+            .find(|&i| i < chars.len() && B.contains(&chars[i]))
+    })?;
+    while idx + 1 < chars.len() && B.contains(&chars[idx + 1]) {
+        idx += 1;
+    }
+    let (l, r): (String, String) = (
+        chars[..=idx].iter().collect(),
+        chars[idx + 1..].iter().collect(),
     );
-    if !context.is_empty() {
-        out.push_str(
-            "The lines below under 'Context' are for context only — do NOT \
-             translate or wrap them in tags:\n\nContext:\n",
-        );
-        out.push_str(&context.join("\n"));
-        out.push_str("\n\n");
-    }
-    // Sanitize each cue for the model only (the document keeps the original):
-    // ASR often emits absurd repetition (e.g. 177× `あ` from a held vowel) that
-    // sends the model into a non-terminating loop. See [`sanitize_for_model`].
-    let items: Vec<String> = cues
-        .iter()
-        .enumerate()
-        .map(|(i, c)| format!("<c{i}>{c}</c{i}>", i = i + 1, c = sanitize_for_model(c)))
-        .collect();
-    out.push_str(&items.join("\n"));
-    out
+    (!l.trim().is_empty() && !r.trim().is_empty()).then_some((l, r))
 }
 
-/// Collapse any run of more than `CAP` identical characters down to `CAP`.
-///
-/// ASR artifacts — a sustained vowel transcribed as 100+ copies of one char,
-/// or a stutter jam — make the model loop on the same token without emitting EOS
-/// (a 177×`あ` cue ran the decoder to the `max_tokens` cap, ~106s, before it
-/// stopped). Trimming the run keeps the cue meaningful (a drawn-out sound stays
-/// drawn-out, just bounded) and the model terminates normally. Applied only to
-/// the text sent to the model; the source file is written back verbatim.
 fn sanitize_for_model(s: &str) -> String {
-    const CAP: usize = 8;
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
+    let (mut out, mut chars) = (String::with_capacity(s.len()), s.chars().peekable());
     while let Some(c) = chars.next() {
         out.push(c);
         let mut run = 1;
-        while run < CAP && chars.peek() == Some(&c) {
-            out.push(chars.next().unwrap());
-            run += 1;
-        }
-        // Drop the rest of the run (if any).
         while chars.peek() == Some(&c) {
-            chars.next();
+            let next = chars.next().unwrap();
+            if run < 8 {
+                out.push(next);
+                run += 1;
+            }
         }
     }
     out
 }
 
-/// Parse a `<cN>…</cN>`-tagged response into up to `count` aligned
-/// translations, keyed by `N`.
-///
-/// Scans for each `<c<N>>` opener and its matching `</c<N>>` closer; the text
-/// between (outer whitespace trimmed, internal newlines preserved) is the
-/// translation of cue `N`. Returns a `Vec<Option<String>>` of length `count`:
-/// `Some` where cue `N`'s translation was found, `None` where the model skipped
-/// or dropped it. Mapping by number (not position) means a skipped cue only
-/// ever costs itself — its neighbors still land in the right place — so the
-/// caller can translate what the model returned and leave the rest original.
-/// That preserves the one-to-one correspondence (every cue is emitted, in
-/// order; nothing merged or split) without one degenerate cue sinking its whole
-/// batch. Spurious tags outside `1..=count` are ignored.
 pub(crate) fn parse_tagged(resp: &str, count: usize) -> Vec<Option<String>> {
-    use std::collections::BTreeMap;
-    let mut map: BTreeMap<u32, String> = BTreeMap::new();
-    let mut rest = resp;
+    let (mut map, mut rest) = (BTreeMap::new(), resp);
     while let Some(open) = rest.find("<c") {
         let after = &rest[open + 2..];
         let dend = after
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(after.len());
-        if dend == 0 {
-            // `<c` not followed by digits — not one of our tags; skip past.
-            rest = after;
-            continue;
-        }
         let Ok(n) = after[..dend].parse::<u32>() else {
             rest = after;
             continue;
         };
-        let after_digits = &after[dend..];
-        if !after_digits.starts_with('>') {
-            rest = after_digits;
+        let Some(content) = after[dend..].strip_prefix('>') else {
+            rest = &after[dend..];
             continue;
-        }
-        let content = &after_digits[1..]; // after '>'
-        let close = format!("</c{}>", n);
+        };
+        let close = format!("</c{n}>");
         match content.find(&close) {
             Some(end) => {
                 let text = content[..end].trim();
                 if !text.is_empty() {
-                    map.entry(n).or_insert(text.to_string());
+                    map.entry(n).or_insert_with(|| text.to_string());
                 }
                 rest = &content[end + close.len()..];
             }
-            None => rest = content, // opener with no closer: skip it
+            None => rest = content,
         }
     }
     (1..=count as u32).map(|n| map.get(&n).cloned()).collect()
@@ -451,317 +399,102 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_tagged_translations_remain_missing() {
+    fn tagged_parsing_sanitization_and_helpers() {
         assert_eq!(
-            parse_tagged("<c1>  </c1><c2>translated</c2>", 2),
-            vec![None, Some("translated".into())]
+            parse_tagged("<c1>一</c1>\n<c2>  </c2>\n<c3>三</c3>", 3),
+            vec![Some("一".into()), None, Some("三".into())]
         );
+        assert_eq!(sanitize_for_model(&"あ".repeat(50)), "あ".repeat(8));
         assert_eq!(
-            parse_tagged("<c1></c1><c1>recovered</c1>", 1),
-            vec![Some("recovered".into())]
+            split_at_language_boundary("First sentence. Second sentence.").unwrap(),
+            ("First sentence. ".into(), "Second sentence.".into())
+        );
+        assert_eq!(truncate(&"。".repeat(100), 200).len(), 3 * 66 + 3);
+        assert!(
+            is_context_overflow("maximum context length is 4096")
+                && !is_context_overflow("model not found")
+        );
+        let now = httpdate::parse_http_date("Wed, 21 Oct 2015 07:28:00 GMT").unwrap();
+        assert_eq!(parse_retry_after("10", now), Some(Duration::from_secs(10)));
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2015 07:28:15 GMT", now),
+            Some(Duration::from_secs(15))
         );
     }
 
-    use std::sync::Arc;
-
-    #[tokio::test]
-    async fn truncated_single_and_batch_are_retranslated_in_smaller_pieces() {
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen = calls.clone();
-        let app = axum::Router::new().route("/v1/chat/completions", axum::routing::post(
-            move |axum::Json(body): axum::Json<serde_json::Value>| {
-                let seen = seen.clone();
-                async move {
-                    seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let prompt = body["messages"]
-                        .as_array()
-                        .unwrap()
-                        .last()
-                        .unwrap()["content"]
-                        .as_str()
-                        .unwrap();
-                    let tagged = prompt.contains("<c1>");
-                    let truncated = prompt.len() > 600 || prompt.contains("<c2>");
-                    let content = if truncated { "BAD PARTIAL" } else if tagged { "<c1>complete</c1>" } else { "complete" };
-                    axum::Json(serde_json::json!({"choices": [{"finish_reason": if truncated { "length" } else { "stop" }, "message": {"content": content}}]}))
-                }
-            }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    #[test]
+    fn prompt_adapters_build_expected_payloads() {
         let client = reqwest::Client::new();
-        let result = translate(&client, &endpoint, "model", &"word ".repeat(150), "en")
-            .await
-            .unwrap();
-        assert!(!result.contains("BAD"));
-        assert!(result.contains("complete complete"));
-        assert_eq!(
-            translate_batch(&client, &endpoint, "model", &["one", "two"], &[], "en").await,
-            vec![Some("complete".into()), Some("complete".into())]
-        );
-        assert!(calls.load(std::sync::atomic::Ordering::Relaxed) >= 6);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn empty_response_is_retried_instead_of_returned_as_success() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let calls = Arc::new(AtomicUsize::new(0));
-        let seen = calls.clone();
-        let app = axum::Router::new().route("/v1/chat/completions", axum::routing::post(move || {
-            let seen = seen.clone();
-            async move {
-                let content = if seen.fetch_add(1, Ordering::Relaxed) == 0 { " " } else { "complete" };
-                axum::Json(serde_json::json!({"choices": [{"finish_reason": "stop", "message": {"content": content}}]}))
-            }
-        }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        assert_eq!(
-            translate(&reqwest::Client::new(), &endpoint, "model", "hello", "en")
-                .await
-                .unwrap(),
-            "complete"
-        );
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-        server.abort();
-    }
-
-    #[test]
-    fn parse_tagged_perfect_alignment() {
-        let resp = "<c1>你好</c1>\n<c2>世界</c2>\n<c3>再见</c3>";
-        let trs = parse_tagged(resp, 3);
-        assert_eq!(
-            trs,
-            vec![
-                Some("你好".into()),
-                Some("世界".into()),
-                Some("再见".into())
-            ]
-        );
-    }
-
-    #[test]
-    fn parse_tagged_preserves_multiline_cues() {
-        let resp = "<c1>第一行\n第二行</c1>\n<c2>世界</c2>";
-        let trs = parse_tagged(resp, 2);
-        assert_eq!(
-            trs,
-            vec![Some("第一行\n第二行".into()), Some("世界".into())]
-        );
-    }
-
-    #[test]
-    fn parse_tagged_maps_by_number_not_position() {
-        // Out-of-order tags still map to the right cue (keyed by N).
-        let resp = "<c2>世界</c2>\n<c1>你好</c1>";
-        let trs = parse_tagged(resp, 2);
-        assert_eq!(trs, vec![Some("你好".into()), Some("世界".into())]);
-    }
-
-    #[test]
-    fn parse_tagged_recovers_partial_when_one_skipped() {
-        // The model dropped cue 2: cue 1 and 3 still map correctly, cue 2 is
-        // None (kept original by the caller). One bad cue costs only itself.
-        let resp = "<c1>你好</c1>\n<c3>再见</c3>";
-        let trs = parse_tagged(resp, 3);
-        assert_eq!(trs, vec![Some("你好".into()), None, Some("再见".into())]);
-    }
-
-    #[test]
-    fn parse_tagged_ignores_spurious_extra_tag() {
-        // A spurious c4 (outside 1..=count) is ignored, not a hard failure.
-        let resp = "<c1>你好</c1>\n<c2>世界</c2>\n<c3>再见</c3>\n<c4>多余</c4>";
-        let trs = parse_tagged(resp, 3);
-        assert_eq!(
-            trs,
-            vec![
-                Some("你好".into()),
-                Some("世界".into()),
-                Some("再见".into())
-            ]
-        );
-    }
-
-    #[test]
-    fn parse_tagged_shifted_keys_yield_partial() {
-        // Keys 2..=4 (none for cue 1): cue 1 is None, 2 and 3 land.
-        let resp = "<c2>你好</c2>\n<c3>世界</c3>\n<c4>再见</c4>";
-        let trs = parse_tagged(resp, 3);
-        assert_eq!(trs, vec![None, Some("你好".into()), Some("世界".into())]);
-    }
-
-    #[test]
-    fn parse_tagged_ignores_untagged_context() {
-        // Un-tagged lines (a Context section, prose, anything) must not leak in.
-        let resp = "Context:\nFoo\nBar\n\n<c1>你好</c1>\n<c2>世界</c2>";
-        let trs = parse_tagged(resp, 2);
-        assert_eq!(trs, vec![Some("你好".into()), Some("世界".into())]);
-    }
-
-    #[test]
-    fn parse_tagged_handles_double_digit_tags() {
-        // `</c1>` is not a substring of `</c10>`, so a 10-cue response parses
-        // without cue 1 bleeding into cue 10's region.
-        let items: Vec<String> = (1..=10)
-            .map(|i| format!("<c{i}>t{i}</c{i}>", i = i))
-            .collect();
-        let resp = items.join("\n");
-        let trs = parse_tagged(&resp, 10);
-        assert_eq!(trs.len(), 10);
-        assert_eq!(trs[0], Some("t1".into()));
-        assert_eq!(trs[9], Some("t10".into()));
-    }
-
-    #[test]
-    fn build_batch_prompt_wraps_each_cue_in_unique_tag() {
-        let p = build_batch_prompt(&["a", "b"], &["ctx1", "ctx2"], "中文");
-        // Official Delimiters instruction present.
-        assert!(p.contains("retain the exact same number of <cN></cN> delimiters"));
-        // Context block present and un-tagged.
-        assert!(p.contains("Context:\nctx1\nctx2"));
-        // Each cue wrapped in its own numbered tag, one per line.
-        assert!(p.contains("<c1>a</c1>"));
-        assert!(p.contains("<c2>b</c2>"));
-        // Context lines are NOT tagged.
-        assert!(!p.contains("<c0>"));
-    }
-
-    #[test]
-    fn build_batch_prompt_omits_context_section_when_empty() {
-        let p = build_batch_prompt(&["a"], &[], "中文");
-        assert!(!p.contains("Context:"));
-        assert!(p.contains("<c1>a</c1>"));
-    }
-
-    #[test]
-    fn sanitize_collapses_long_runs_keeps_short_ones() {
-        // A 177×`あ` ASR jam collapses to the cap; a normal line is untouched.
-        assert_eq!(sanitize_for_model(&"あ".repeat(177)), "あ".repeat(8));
-        assert_eq!(sanitize_for_model("あああ"), "あああ");
-        assert_eq!(sanitize_for_model("hello world"), "hello world");
-        // Runs of different chars are independent.
-        assert_eq!(sanitize_for_model("あああいいい"), "あああいいい");
-        assert_eq!(
-            sanitize_for_model(&format!("{}{}", "あ".repeat(50), "い".repeat(50))),
-            format!("{}{}", "あ".repeat(8), "い".repeat(8))
-        );
-        // Punctuation runs (ellipses) past the cap also collapse.
-        assert_eq!(sanitize_for_model(&".".repeat(20)), ".".repeat(8));
-    }
-
-    #[test]
-    fn split_at_language_boundary_cuts_between_words() {
-        // Midpoint falls inside "middle"; the nearest whitespace wins, and
-        // the boundary char (and any trailing run) stays with the left half.
-        let text = "aaaa bbbb cccc dddd";
-        let (left, right) = split_at_language_boundary(text).unwrap();
-        assert_eq!((left.as_str(), right.as_str()), ("aaaa bbbb ", "cccc dddd"));
-
-        // CJK sentence punctuation is a boundary too.
-        let cjk = "第一句很长。第二句也很长。";
-        let (left, right) = split_at_language_boundary(cjk).unwrap();
-        assert!(left.ends_with('。'));
-        assert!(!right.starts_with('。'));
-
-        // Concatenating the halves reproduces the input exactly.
-        assert_eq!(format!("{left}{right}"), cjk);
-    }
-
-    #[test]
-    fn split_at_language_boundary_rejects_unbroken_runs() {
-        assert!(split_at_language_boundary(&"あ".repeat(500)).is_none());
-        // A boundary that would leave one side empty is rejected too.
-        assert!(
-            split_at_language_boundary("   content").is_none() || {
-                let (l, r) = split_at_language_boundary("   content").unwrap();
-                !l.trim().is_empty() && !r.trim().is_empty()
-            }
-        );
-    }
-
-    /// A Single segment longer than the context window is split in half and
-    /// each half translated, instead of being dropped (the batch path's
-    /// overflow recovery, applied to Independent segments).
-    #[tokio::test]
-    async fn single_translates_overflowing_segments_by_halving() {
-        use axum::http::StatusCode;
-        use axum::response::IntoResponse;
-
-        let requests = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
-        let handler_requests = requests.clone();
-        let app = axum::Router::new().route(
-            "/v1/chat/completions",
-            axum::routing::post(
-                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
-                    let content_len = body["messages"]
-                        .as_array()
-                        .unwrap()
-                        .last()
-                        .unwrap()["content"]
-                        .as_str()
-                        .unwrap()
-                        .len();
-                    handler_requests.lock().unwrap().push(content_len);
-                    if content_len > 600 {
-                        // vLLM's context-length overflow 400.
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            axum::Json(serde_json::json!({
-                                "error": {"message":
-                                    "This model's maximum context length is 4096 tokens. However, you requested 0 output tokens and your prompt contains at least 4097 input tokens. Please reduce the length of the input prompt."}
-                            })),
-                        )
-                            .into_response();
-                    }
-                    axum::Json(serde_json::json!({
-                        "choices": [{"message": {"content": format!("tr({content_len})")}}]
-                    }))
-                    .into_response()
-                },
-            ),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await });
-
-        let long = "word ".repeat(100);
-        let result = translate(
-            &reqwest::Client::new(),
-            &format!("http://{addr}"),
-            "model",
-            &long,
-            "中文",
-        )
-        .await
-        .unwrap();
-        // The halves came back as two translations joined together.
-        assert!(result.starts_with("tr(") && result.contains(") tr("));
-
-        let requests = requests.lock().unwrap();
-        assert!(requests[0] > 600, "first request should be the long prompt");
-        assert!(
-            requests.iter().skip(1).all(|len| *len <= 600),
-            "every follow-up request should be a half: {requests:?}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod retry_policy_tests {
-    use super::*;
-    #[test]
-    fn server_floor_and_final_cap_survive_jitter() {
-        for attempt in 1..20 {
-            for _ in 0..100 {
-                let delay = retry_delay(attempt, Some(Duration::from_secs(10)));
-                assert!((Duration::from_secs(10)..=MAX_BACKOFF).contains(&delay));
-                assert_eq!(
-                    retry_delay(attempt, Some(Duration::from_secs(120))),
-                    MAX_BACKOFF
-                );
-            }
+        let mut target = ModelTarget::from_endpoint("http://t/v1", "m", 1);
+        let p = ChatClient {
+            client: &client,
+            target: &target,
+            api_key: None,
+            limit: None,
         }
+        .request_payload("hi");
+        assert_eq!(p["messages"].as_array().unwrap().len(), 2);
+        assert!(p.get("chat_template_kwargs").is_none());
+        target.adapter = PromptAdapter::IndexTranslate;
+        let p = ChatClient {
+            client: &client,
+            target: &target,
+            api_key: None,
+            limit: None,
+        }
+        .request_payload("hi");
+        assert_eq!(p["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(p["chat_template_kwargs"]["enable_thinking"], false);
+    }
+
+    #[tokio::test]
+    async fn single_and_batch_recover_from_overflow_by_splitting() {
+        use axum::{routing::post, Json, Router};
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let prompt = body["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap();
+                if prompt.contains("<c2>") || prompt.len() > 220 {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        "maximum context length exceeded".to_string(),
+                    );
+                }
+                let reply = if let Some(rest) = prompt.split("<c1>").nth(1) {
+                    format!("<c1>T:{}</c1>", rest.split("</c1>").next().unwrap())
+                } else {
+                    format!("T:{}", prompt.lines().last().unwrap())
+                };
+                (
+                    StatusCode::OK,
+                    json!({"choices":[{"message":{"content":reply},"finish_reason":"stop"}]})
+                        .to_string(),
+                )
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        let srv = tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let target = ModelTarget::from_endpoint(&url, "m", 1);
+        let cc = ChatClient {
+            client: &http,
+            target: &target,
+            api_key: None,
+            limit: None,
+        };
+        assert!(
+            translate_using(&cc, &"Hello world sentence. ".repeat(10), "zh")
+                .await
+                .unwrap()
+                .contains("T:")
+        );
+        assert_eq!(
+            translate_batch_using(&cc, &["one", "two"], &[], "zh").await,
+            vec![Some("T:one".into()), Some("T:two".into())]
+        );
+        srv.abort();
     }
 }

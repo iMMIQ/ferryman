@@ -656,17 +656,21 @@ test("models workspace displays concurrency, discovery errors, presets, and cust
         : r.fulfill({ json: s.catalogue }),
     );
     await $("#add-custom-model").click();
+    await expect($(".provider-presets button")).toHaveCount(4);
+    await expect($(".provider-presets")).not.toContainText(
+      /Ollama|Index-Translate/,
+    );
     await $(".provider-presets button").filter({ hasText: "DeepSeek" }).click();
     await expect($('[name="api_base_url"]')).toHaveValue(
       "https://api.deepseek.com/v1",
     );
-    await $('[name="api_name"]').fill("自定义聊天模型");
     await $('[name="api_base_url"]').fill("https://example.test/v1");
     await $('[name="api_key"]').fill("test-key");
     await $("#read-api-models").click();
     await expect($('[name="api_model_id"]')).toHaveValue("my-chat");
     await expect($('[name="api_context"]')).toHaveValue("4096");
     await expect($(".probe-chips button")).toHaveCount(2);
+    await $('[name="api_name"]').fill("自定义聊天模型");
     await page.getByRole("button", { name: "保存 API", exact: true }).click();
     await expect($("#custom-api-form")).toHaveCount(0);
     assert.equal(saved.api_key, "test-key");

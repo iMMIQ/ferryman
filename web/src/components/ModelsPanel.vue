@@ -33,7 +33,7 @@ interface ProviderPreset {
 const presets: ProviderPreset[] = [
   {
     label: "OpenAI",
-    name: "OpenAI GPT-4o-mini",
+    name: "OpenAI",
     base_url: "https://api.openai.com/v1",
     adapter: "generic",
     context_length: 128000,
@@ -42,7 +42,7 @@ const presets: ProviderPreset[] = [
   },
   {
     label: "DeepSeek",
-    name: "DeepSeek Chat",
+    name: "DeepSeek",
     base_url: "https://api.deepseek.com/v1",
     adapter: "generic",
     context_length: 64000,
@@ -67,24 +67,6 @@ const presets: ProviderPreset[] = [
     max_output_tokens: 4096,
     concurrency: 4,
   },
-  {
-    label: "Ollama",
-    name: "Ollama Local",
-    base_url: "http://127.0.0.1:11434/v1",
-    adapter: "generic",
-    context_length: 8192,
-    max_output_tokens: 2048,
-    concurrency: 2,
-  },
-  {
-    label: "Index-Translate",
-    name: "Index-Translate",
-    base_url: "http://127.0.0.1:8088/v1",
-    adapter: "index_translate",
-    context_length: 2048,
-    max_output_tokens: 768,
-    concurrency: 8,
-  },
 ];
 
 const emptyDraft = () => ({
@@ -94,21 +76,31 @@ const emptyDraft = () => ({
   model_id: "",
   api_key: "",
   adapter: "generic" as PromptAdapter,
-  context_length: 2048,
-  max_output_tokens: 768,
+  context_length: 8192,
+  max_output_tokens: 4096,
   concurrency: 4,
 });
 const draft = reactive(emptyDraft());
+const nameTouched = ref(false);
 
 function applyPreset(p: ProviderPreset) {
-  if (!draft.name) draft.name = p.name;
   draft.base_url = p.base_url;
   draft.adapter = p.adapter;
   draft.context_length = p.context_length;
   draft.max_output_tokens = p.max_output_tokens;
   draft.concurrency = p.concurrency;
+  if (!nameTouched.value) {
+    draft.name = draft.model_id ? `${p.name} · ${draft.model_id}` : p.name;
+  }
   aliases.value = [];
   probeMessage.value = "";
+}
+
+function selectModelId(id: string) {
+  draft.model_id = id;
+  if (!nameTouched.value && !draft.name.trim()) {
+    draft.name = id;
+  }
 }
 
 const modelRows = (m: ModelInfo): [string, string | number][] => [
@@ -143,13 +135,16 @@ const modelRows = (m: ModelInfo): [string, string | number][] => [
 
 async function edit(model?: ModelInfo) {
   Object.assign(draft, model ? { ...model.target, api_key: "" } : emptyDraft());
+  nameTouched.value = !!model;
   aliases.value = [];
   probeMessage.value = "";
   error.value = "";
   editing.value = true;
   await nextTick();
   form.value
-    ?.querySelector<HTMLInputElement>('input[name="api_name"]')
+    ?.querySelector<HTMLInputElement>(
+      model ? 'input[name="api_name"]' : 'input[name="api_base_url"]',
+    )
     ?.focus();
 }
 
@@ -190,7 +185,7 @@ const readModels = () =>
       });
       aliases.value = res.models;
       if (!draft.model_id && aliases.value.length) {
-        draft.model_id = aliases.value[0]!;
+        selectModelId(aliases.value[0]!);
       }
       if (res.context_length) {
         draft.context_length = res.context_length;
@@ -209,7 +204,12 @@ const readModels = () =>
 
 const save = () =>
   runBusy(async () => {
-    await props.store.save({ ...draft, api_key: draft.api_key || null });
+    const resolvedName = draft.name.trim() || draft.model_id.trim();
+    await props.store.save({
+      ...draft,
+      name: resolvedName,
+      api_key: draft.api_key || null,
+    });
     busy.value = false;
     finishEdit();
     toast.success(t("models.toastSaved"));
@@ -440,16 +440,6 @@ const revealInvalid = (e: Event) => {
 
         <fieldset class="stack" :disabled="busy">
           <label>
-            {{ t("models.name") }}
-            <input
-              v-model="draft.name"
-              name="api_name"
-              required
-              maxlength="512"
-              :placeholder="t('models.namePlaceholder')"
-            />
-          </label>
-          <label>
             {{ t("models.baseUrl") }}
             <input
               v-model="draft.base_url"
@@ -467,7 +457,7 @@ const revealInvalid = (e: Event) => {
               type="password"
               autocomplete="new-password"
               :placeholder="
-                draft.id ? t('models.apiKeyKeep') : t('models.apiKeyLocal')
+                draft.id ? t('models.apiKeyKeep') : t('models.apiKeyOptional')
               "
             />
           </label>
@@ -498,7 +488,7 @@ const revealInvalid = (e: Event) => {
                 type="button"
                 class="chip-btn mono"
                 :aria-pressed="draft.model_id === a"
-                @click="draft.model_id = a"
+                @click="selectModelId(a)"
               >
                 {{ a }}
               </button>
@@ -513,11 +503,23 @@ const revealInvalid = (e: Event) => {
               list="api-model-aliases"
               required
               maxlength="512"
+              :placeholder="t('models.modelIdPlaceholder')"
             />
           </label>
           <datalist id="api-model-aliases">
             <option v-for="a in aliases" :key="a" :value="a" />
           </datalist>
+
+          <label>
+            {{ t("models.name") }}
+            <input
+              v-model="draft.name"
+              name="api_name"
+              maxlength="512"
+              :placeholder="t('models.namePlaceholder')"
+              @input="nameTouched = true"
+            />
+          </label>
 
           <details class="settings">
             <summary>

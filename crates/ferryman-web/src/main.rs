@@ -703,4 +703,114 @@ mod tests {
                 .is_empty()
         );
     }
+
+    #[tokio::test]
+    async fn migrates_schema_v3_jobs_submissions_and_models_to_v6() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("jobs.sqlite3");
+        let job_id = Uuid::new_v4();
+        let sub_id = Uuid::new_v4();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY NOT NULL, owner TEXT NOT NULL, filename TEXT NOT NULL,
+                    preset TEXT NOT NULL, target_language TEXT NOT NULL, output_mode TEXT NOT NULL,
+                    status TEXT NOT NULL, total INTEGER NOT NULL, completed INTEGER NOT NULL,
+                    translated INTEGER NOT NULL, failed_segments INTEGER NOT NULL, error TEXT,
+                    batch_size INTEGER NOT NULL, context_segments INTEGER NOT NULL,
+                    cache_enabled INTEGER NOT NULL, result_available INTEGER NOT NULL,
+                    source_path TEXT, source_storage TEXT, save_path TEXT, save_storage TEXT,
+                    job_dir TEXT NOT NULL, input_path TEXT NOT NULL, output_path TEXT NOT NULL,
+                    save_to TEXT, save_root TEXT, overwrite INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, model_json TEXT
+                 );
+                 CREATE TABLE model_sources (
+                    owner TEXT NOT NULL, id TEXT NOT NULL, source TEXT NOT NULL, definition TEXT NOT NULL,
+                    PRIMARY KEY(owner, id)
+                 );
+                 CREATE TABLE submissions (
+                    owner TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, response TEXT NOT NULL,
+                    PRIMARY KEY(owner, id)
+                 );
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+            let model_json = json!({
+                "id": "custom:legacy",
+                "name": "Legacy Model",
+                "base_url": "https://api.example.com/v1",
+                "model_id": "gpt-4o-mini",
+                "adapter": "generic",
+                "context_length": 8192,
+                "max_output_tokens": 2048,
+                "concurrency": 4
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO jobs VALUES (
+                    ?1,'alice','book.epub','index-2b','中文','bilingual','completed',
+                    10,10,10,0,NULL,25,5,1,1,'books/book.epub','documents',NULL,NULL,
+                    '/tmp/j','/tmp/j/in.epub','/tmp/j/out.epub',NULL,NULL,0,100,200,?2
+                 )",
+                rusqlite::params![job_id.to_string(), model_json],
+            )
+            .unwrap();
+            let stored_model = json!({
+                "info": {
+                    "target": {
+                        "id": "custom:legacy",
+                        "name": "Legacy Model",
+                        "base_url": "https://api.example.com/v1",
+                        "model_id": "gpt-4o-mini",
+                        "adapter": "generic",
+                        "context_length": 8192,
+                        "max_output_tokens": 2048,
+                        "concurrency": 4
+                    },
+                    "source": "custom",
+                    "category": "chat",
+                    "deployment_status": "custom",
+                    "runtime_status": "ready",
+                    "available": true,
+                    "has_api_key": true,
+                    "devices": []
+                },
+                "api_key": "sk-legacy"
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO model_sources VALUES ('alice','custom:legacy','custom',?1)",
+                [stored_model],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO submissions VALUES ('alice',?1,'{}','{\"jobs\":[]}')",
+                [sub_id.to_string()],
+            )
+            .unwrap();
+        }
+        let store = JobStore::open(db).await.unwrap();
+        let page = store
+            .list_page("alice".into(), None, None, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.jobs[0].id, job_id);
+        assert_eq!(
+            page.jobs[0].model.as_ref().map(|m| m.name.as_str()),
+            Some("Legacy Model")
+        );
+        let models = store.models("alice".into()).await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].api_key, "sk-legacy");
+        assert_eq!(
+            store
+                .submission("alice".into(), sub_id, "{}".into())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("{\"jobs\":[]}")
+        );
+    }
 }

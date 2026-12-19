@@ -134,7 +134,7 @@ impl JobStore {
                      CREATE INDEX jobs_owner_status_created_idx ON jobs(owner,status,created_at DESC,id DESC);
                      PRAGMA user_version=6;COMMIT;",
                 )?,
-                5 => migrate_v5_to_v6(c)?,
+                1..=5 => migrate_legacy_to_v6(c)?,
                 SCHEMA_VERSION => {}
                 v => bail!("unsupported job database schema {v}; expected {SCHEMA_VERSION}"),
             }
@@ -143,8 +143,20 @@ impl JobStore {
                    source TEXT NOT NULL,definition TEXT NOT NULL,PRIMARY KEY(owner,id));
                  CREATE TABLE IF NOT EXISTS submissions(owner TEXT NOT NULL,id TEXT NOT NULL,
                    payload TEXT NOT NULL,response TEXT NOT NULL,created_at INTEGER NOT NULL DEFAULT 0,
-                   PRIMARY KEY(owner,id));
-                 CREATE INDEX IF NOT EXISTS submissions_created_idx ON submissions(created_at);",
+                   PRIMARY KEY(owner,id));",
+            )?;
+            let has_sub_created: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('submissions') WHERE name='created_at')",
+                [],
+                |r| r.get(0),
+            )?;
+            if !has_sub_created {
+                c.execute_batch(
+                    "ALTER TABLE submissions ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+            c.execute_batch(
+                "CREATE INDEX IF NOT EXISTS submissions_created_idx ON submissions(created_at);",
             )?;
             Ok(())
         }).await?;
@@ -562,8 +574,13 @@ fn upsert_job(conn: &Connection, e: &JobEntry) -> Result<()> {
     Ok(())
 }
 
-fn migrate_v5_to_v6(conn: &mut Connection) -> Result<()> {
+fn migrate_legacy_to_v6(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let has_model_json: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='model_json')",
+        [],
+        |r| r.get(0),
+    )?;
     let st_kind = |s: Option<String>| match s.as_deref() {
         Some("documents") => Some(StorageKind::Documents),
         Some("remote_fs") => Some(StorageKind::RemoteFs),
@@ -583,9 +600,12 @@ fn migrate_v5_to_v6(conn: &mut Connection) -> Result<()> {
                 "failed" => JobStatus::Failed,
                 _ => JobStatus::Cancelled,
             };
-            let model = r
-                .get::<_, Option<String>>("model_json")?
-                .and_then(|s| serde_json::from_str(&s).ok());
+            let model = if has_model_json {
+                r.get::<_, Option<String>>("model_json")?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+            } else {
+                None
+            };
             let settings = TranslationSettings {
                 batch_size: r.get::<_, i64>("batch_size")? as usize,
                 context_segments: r.get::<_, i64>("context_segments")? as usize,

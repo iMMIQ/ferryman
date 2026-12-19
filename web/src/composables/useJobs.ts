@@ -10,7 +10,8 @@ const isStaleActive = (cand: Job, known: Job | undefined) =>
   (cand.updated_at < known.updated_at ||
     (terminal(known) &&
       !terminal(cand) &&
-      cand.updated_at <= known.updated_at));
+      cand.updated_at <= known.updated_at &&
+      cand.created_at <= known.created_at));
 
 export function useJobs() {
   const toast = useToast();
@@ -61,10 +62,10 @@ export function useJobs() {
       state.startedAt[next.id] = Math.floor(Date.now() / 1000);
     }
   };
-  const remember = (items: Job[]) =>
+  const remember = (items: Job[], authoritative = false) =>
     items.forEach((j) => {
       const prev = state.byId[j.id];
-      if (isStaleActive(j, prev)) return;
+      if (!authoritative && isStaleActive(j, prev)) return;
       trackStart(prev, j);
       state.byId[j.id] = j;
     });
@@ -112,26 +113,24 @@ export function useJobs() {
     }
   }
 
-  async function fetchList(rollbackCursors?: (string | null)[]) {
+  async function fetchList(targetCursors?: (string | null)[]) {
     const seq = ++listSeq;
     state.loading = true;
+    const cursors = targetCursors ?? state.cursors;
     const q = new URLSearchParams();
     if (state.phase !== "all") q.set("phase", state.phase);
     const trimmed = state.search.trim();
     if (trimmed) q.set("q", trimmed);
-    const cur = state.cursors.at(-1);
+    const cur = cursors.at(-1);
     if (cur) q.set("cursor", cur);
     const page = await req<JobPage>("list", `/api/jobs?${q}`);
     if (seq !== listSeq) return;
     state.loading = false;
-    if (!page) {
-      if (rollbackCursors) state.cursors = rollbackCursors;
-      return;
+    if (!page) return;
+    if (!page.jobs.length && cursors.length > 1) {
+      return void fetchList(cursors.slice(0, -1));
     }
-    if (!page.jobs.length && state.cursors.length > 1) {
-      state.cursors.pop();
-      return void fetchList();
-    }
+    state.cursors = [...cursors];
     for (const j of page.jobs) notifyTransition(state.byId[j.id], j);
     const terminalIds = new Set(
       page.jobs.filter((j) => terminal(j)).map((j) => j.id),
@@ -142,16 +141,17 @@ export function useJobs() {
     ) {
       state.activeJobs = state.activeJobs.filter((j) => !terminalIds.has(j.id));
     }
-    state.jobs = mergeLive(page.jobs);
+    const merged = mergeLive(page.jobs);
+    state.jobs = merged;
     state.total = page.total;
     state.counts = page.counts ?? null;
     state.next = page.next_cursor;
     state.loaded = true;
     state.error = "";
-    remember(page.jobs);
+    remember(merged, true);
   }
 
-  async function fetchActive() {
+  async function fetchActive(syncList = true) {
     const res = await req<{ jobs: Job[] }>("active", "/api/jobs/active");
     if (!res) return;
     const prev = state.activeJobs;
@@ -166,7 +166,7 @@ export function useJobs() {
       fresh.some((j) => !prev.some((o) => o.id === j.id)) ||
       state.jobs.some((j) => !terminal(j) && !live.has(j.id));
     state.jobs = mergeLive(state.jobs);
-    if (changed) void fetchList();
+    if (syncList && changed) void fetchList();
   }
 
   function schedulePoll() {
@@ -182,13 +182,14 @@ export function useJobs() {
           ? 2500
           : 10000;
     timer = setTimeout(async () => {
-      if (!document.hidden) await Promise.all([fetchActive(), fetchList()]);
+      if (!document.hidden)
+        await Promise.all([fetchActive(false), fetchList()]);
       schedulePoll();
     }, ms);
   }
 
   async function refresh() {
-    await Promise.all([fetchActive(), fetchList()]);
+    await Promise.all([fetchActive(false), fetchList()]);
     schedulePoll();
   }
 
@@ -290,7 +291,7 @@ export function useJobs() {
           const job: Job = ev.job;
           const prev = state.byId[job.id];
           notifyTransition(prev, job);
-          remember([job]);
+          remember([job], true);
           state.activeJobs = terminal(job)
             ? state.activeJobs.filter((x) => x.id !== job.id)
             : [job, ...state.activeJobs.filter((x) => x.id !== job.id)];
@@ -357,16 +358,12 @@ export function useJobs() {
     },
     next: () => {
       if (state.next && !state.loading) {
-        const prev = [...state.cursors];
-        state.cursors.push(state.next);
-        void fetchList(prev);
+        void fetchList([...state.cursors, state.next]);
       }
     },
     previousPage: () => {
       if (state.cursors.length > 1 && !state.loading) {
-        const prev = [...state.cursors];
-        state.cursors.pop();
-        void fetchList(prev);
+        void fetchList(state.cursors.slice(0, -1));
       }
     },
     act,

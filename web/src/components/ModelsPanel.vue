@@ -240,11 +240,13 @@ const revealInvalid = (e: Event) => {
   >
     <div class="models-toolbar">
       <span class="muted tabular">{{
-        store.loaded.value
-          ? t("status.modelsReady", {
-              count: store.models.value.filter((m) => m.available).length,
-            })
-          : t("status.connecting")
+        !store.loaded.value
+          ? t("status.connecting")
+          : !store.connected.value
+            ? t("status.offline")
+            : t("status.modelsReady", {
+                count: store.models.value.filter((m) => m.available).length,
+              })
       }}</span>
       <div class="row wrap">
         <button
@@ -411,7 +413,10 @@ const revealInvalid = (e: Event) => {
       </li>
     </TransitionGroup>
 
-    <div v-else-if="store.loaded.value" class="empty-state card">
+    <div
+      v-else-if="store.loaded.value && store.connected.value"
+      class="empty-state card"
+    >
       <div class="empty-icon"><AppIcon name="model" :size="24" /></div>
       <strong>{{ t("models.emptyTitle") }}</strong>
       <p class="muted">{{ t("models.emptyDesc") }}</p>
@@ -585,6 +590,7 @@ const revealInvalid = (e: Event) => {
                   name="api_concurrency"
                   type="number"
                   min="1"
+                  max="256"
                   required
                 />
               </label>

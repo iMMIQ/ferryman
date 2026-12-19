@@ -77,7 +77,13 @@ impl PdfDoc {
         merge_across_pages(&mut pages);
         let (mut page_data, mut seg_index) = (Vec::with_capacity(pages.len()), Vec::new());
         for (media, paras) in pages {
-            let cols = page_cols(paras.iter().flat_map(|p| &p.lines)).unwrap_or(PageCols {
+            let cols = page_cols(
+                paras
+                    .iter()
+                    .flat_map(|p| &p.lines)
+                    .filter(|l| l.angle.abs() <= 0.1),
+            )
+            .unwrap_or(PageCols {
                 x0: media.0,
                 x1: media.2,
                 leading: 13.5,
@@ -200,6 +206,13 @@ impl Document for PdfDoc {
                     .fold(f64::NEG_INFINITY, f64::max);
                 if next_below.is_finite() {
                     next_below
+                } else if angle.abs() > 0.1 {
+                    let (llx, lly, urx, ury) = pg.media;
+                    let min_rot_y = [(llx, lly), (urx, lly), (llx, ury), (urx, ury)]
+                        .into_iter()
+                        .map(|(x, y)| rot(-angle, x, y).1)
+                        .fold(f64::INFINITY, f64::min);
+                    (min_rot_y + 22.0).min(para.bot)
                 } else {
                     pg.media.1 + 22.0
                 }
@@ -328,7 +341,14 @@ impl Document for PdfDoc {
                 orig_pages.len() == self.pages.len(),
                 "page tree changed between open and write"
             );
-            kpdf.renumber_objects_with(doc.max_id + 1);
+            let obj_count = u32::try_from(kpdf.objects.len())
+                .context("translated PDF overlay exceeds object count limit")?;
+            let start_id = doc
+                .max_id
+                .checked_add(1)
+                .filter(|s| s.checked_add(obj_count).is_some())
+                .ok_or_else(|| anyhow!("PDF object IDs overflow u32"))?;
+            kpdf.renumber_objects_with(start_id);
             let kpages: Vec<ObjectId> = kpdf.get_pages().into_values().collect();
             let k_contents: Vec<Vec<u8>> = kpages
                 .iter()
@@ -370,7 +390,7 @@ impl Document for PdfDoc {
                     let orig_dict = doc.get_dictionary(orig).ok();
                     let rotate = orig_dict
                         .and_then(|d| inherited(&doc, d, b"Rotate").cloned())
-                        .and_then(|o| o.as_i64().ok());
+                        .and_then(|o| doc.dereference(&o).ok().and_then(|(_, v)| v.as_i64().ok()));
                     let crop_box = orig_dict
                         .and_then(|d| inherited(&doc, d, b"CropBox").cloned())
                         .and_then(|o| doc.dereference(&o).ok().map(|(_, v)| v.clone()));
@@ -1019,6 +1039,19 @@ mod tests {
                 .unwrap()
                 .get(b"CropBox")
                 .is_ok()
+        );
+
+        // CJK line joining omits spurious ASCII spaces; control chars do not emit .notdef glyphs.
+        assert_eq!(extract::join_lines("人工", "智能"), "人工智能");
+        assert_eq!(extract::join_lines("Hello", "world"), "Hello world");
+        let fonts = text::Fonts::new(PdfFont::shared().unwrap().clone()).unwrap();
+        let shaped = fonts.shape("Hello\tworld").unwrap();
+        assert!(
+            shaped
+                .pieces
+                .iter()
+                .flat_map(|p| &p.glyphs)
+                .all(|g| g.glyph_id.to_u32() != 0)
         );
     }
 }

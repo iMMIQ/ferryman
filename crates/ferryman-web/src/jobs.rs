@@ -1,6 +1,9 @@
 //! Job upload, mounted selection preview/create, pagination, cancel, retry, download, and delete.
 
-use super::storage::{SaveStrategy, StorageKind, file_sha256, path_for_api, resolve_storage_path};
+use super::storage::{
+    SaveStrategy, StorageKind, file_sha256, path_for_api, resolve_storage_path,
+    verify_safe_existing_parent,
+};
 use super::store::{CancelOutcome, InsertBatchError, JobCursor, RetryJobOutcome};
 use super::{
     AppError, AppResult, AppState, DEFAULT_JOB_PAGE_SIZE, JobEntry, JobRecord, JobStatus,
@@ -335,11 +338,10 @@ pub(super) async fn create_job(
     let guard = DirsGuard(vec![dir.clone()]);
     let upload = dir.join(".upload.tmp");
 
-    let (mut filename, mut model_id, mut save_dir) = (None, None, None);
-    let (mut target, mut mode, mut save_st, mut settings) = (
+    let (mut filename, mut model_id, mut save_dir, mut save_st) = (None, None, None, None);
+    let (mut target, mut mode, mut settings) = (
         "中文".to_string(),
         OutputMode::Bilingual,
-        StorageKind::Documents,
         TranslationSettings::default(),
     );
     let mut fields = 0usize;
@@ -390,7 +392,7 @@ pub(super) async fn create_job(
                     "model_id" => model_id = Some(val),
                     "target" => {
                         let trimmed = val.trim();
-                        if trimmed.is_empty() || trimmed.len() > 64 {
+                        if trimmed.is_empty() || trimmed.chars().count() > 64 {
                             return Err(AppError::bad("invalid target language"));
                         }
                         target = trimmed.into();
@@ -400,15 +402,13 @@ pub(super) async fn create_job(
                             .parse()
                             .map_err(|_| AppError::bad("invalid output mode"))?;
                     }
-                    "save_path" if !val.trim().is_empty() => {
-                        save_dir = Some(val.trim().to_string())
-                    }
+                    "save_path" => save_dir = Some(val.trim().to_string()),
                     "save_storage" if !val.trim().is_empty() => {
-                        save_st = match val.trim() {
+                        save_st = Some(match val.trim() {
                             "documents" => StorageKind::Documents,
                             "remote_fs" => StorageKind::RemoteFs,
                             _ => return Err(AppError::bad("invalid save storage")),
-                        };
+                        });
                     }
                     "batch_size" => {
                         settings.batch_size = val
@@ -444,7 +444,9 @@ pub(super) async fn create_job(
         settings,
         now_epoch_seconds(),
     );
-    if let Some(sd) = save_dir {
+    if save_st.is_some() || save_dir.as_deref().is_some_and(|p| !p.is_empty()) {
+        let save_st = save_st.unwrap_or(StorageKind::Documents);
+        let sd = save_dir.unwrap_or_default();
         let (root, dest, rel) = resolve_storage_path(&s.config, &id, save_st, &sd)
             .await
             .map_err(AppError::bad)?;
@@ -456,10 +458,16 @@ pub(super) async fn create_job(
             .map(|v| v.to_string_lossy().into_owned())
             .unwrap_or_else(|| "ferryman-result".into());
         let out_path = dest.join(&out_name);
-        if tokio::fs::symlink_metadata(&out_path).await.is_ok() {
-            return Err(AppError::conflict(
-                "an output file already exists in the save location",
-            ));
+        match tokio::fs::symlink_metadata(&out_path).await {
+            Ok(_) => {
+                return Err(AppError::conflict(
+                    "an output file already exists in the save location",
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(AppError::bad(format!("invalid output path: {err}")));
+            }
         }
         (
             entry.save_root,
@@ -547,7 +555,7 @@ async fn directory_jobs(
     };
     let settings = req.settings.validate_for_web().map_err(AppError::bad)?;
     let target = req.target.trim();
-    if target.is_empty() || target.len() > 64 {
+    if target.is_empty() || target.chars().count() > 64 {
         return Err(AppError::bad("invalid target language"));
     }
     let mut requested: Vec<_> = req
@@ -625,8 +633,8 @@ async fn directory_jobs(
     .map_err(AppError::internal)?
     .map_err(AppError::bad)?;
 
-    let (mut files, mut planned, mut sk_ex, mut sk_un, mut sk_gen) =
-        (Vec::new(), Vec::new(), 0, 0, 0);
+    let (mut files, mut planned, mut sk_ex, mut sk_incompat, mut sk_un, mut sk_gen) =
+        (Vec::new(), Vec::new(), 0, 0, 0, 0);
     let overwrite = req.save_strategy == SaveStrategy::SiblingOverwrite;
     for (src_st, input) in inputs {
         let src_root = &roots[&src_st];
@@ -670,11 +678,19 @@ async fn directory_jobs(
         } else if is_generated_output(&input) {
             sk_gen += 1;
             Some("已生成的译文，不重复翻译")
-        } else if !overwrite && tokio::fs::symlink_metadata(&save_to).await.is_ok() {
-            sk_ex += 1;
-            Some("输出文件已存在，不会覆盖")
         } else {
-            None
+            match tokio::fs::symlink_metadata(&save_to).await {
+                Ok(_) if !overwrite => {
+                    sk_ex += 1;
+                    Some("输出文件已存在，不会覆盖")
+                }
+                Ok(_) => None,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => {
+                    sk_incompat += 1;
+                    Some("输出路径无效或文件名过长")
+                }
+            }
         };
         files.push(PreviewFile {
             source_path: src_path.clone(),
@@ -706,7 +722,7 @@ async fn directory_jobs(
         return Ok(Json(SelectionPreview {
             eligible_count,
             skipped_existing: sk_ex,
-            skipped_incompatible: 0,
+            skipped_incompatible: sk_incompat,
             skipped_unsupported: sk_un,
             skipped_generated: sk_gen,
             files,
@@ -757,7 +773,7 @@ async fn directory_jobs(
     let body = serde_json::to_string(&DirectoryJobsResponse {
         jobs: jobs.iter().map(|e| e.record.clone()).collect(),
         skipped_existing: sk_ex,
-        skipped_incompatible: 0,
+        skipped_incompatible: sk_incompat,
         skipped_unsupported: sk_un,
         skipped_generated: sk_gen,
     })
@@ -770,8 +786,12 @@ async fn directory_jobs(
         .await
         .map_err(map_insert_err)?;
     guard.commit();
-    for e in &jobs {
-        s.events.emit_updated(&e.owner, &e.record);
+    if jobs.len() > 64 {
+        s.events.emit_resync(&id.owner);
+    } else {
+        for e in &jobs {
+            s.events.emit_updated(&e.owner, &e.record);
+        }
     }
     s.notify.notify_waiters();
     Ok(json_created(body))
@@ -795,6 +815,8 @@ pub(super) async fn cancel_job(
     id: UserIdentity,
     Path(jid): Path<Uuid>,
 ) -> AppResult {
+    let jlock = s.job_lock(jid).await;
+    let _jguard = jlock.lock().await;
     match s.store.cancel(id.owner.clone(), jid).await? {
         CancelOutcome::NotFound => Err(AppError::not_found("job not found")),
         CancelOutcome::Writing => Err(AppError::conflict(
@@ -815,17 +837,37 @@ pub(super) async fn retry_job(
     id: UserIdentity,
     Path(jid): Path<Uuid>,
 ) -> AppResult {
-    if s.running.lock().await.contains_key(&jid) {
-        return Err(AppError::conflict("任务仍在运行或停止中，请稍后重试"));
-    }
-    let existing = s
-        .store
-        .get(id.owner.clone(), jid)
-        .await?
-        .ok_or_else(|| AppError::not_found("job not found"))?;
+    let existing = {
+        let jlock = s.job_lock(jid).await;
+        let _jguard = jlock.lock().await;
+        if s.running.lock().await.contains_key(&jid) {
+            return Err(AppError::conflict("任务仍在运行或停止中，请稍后重试"));
+        }
+        let existing = s
+            .store
+            .get(id.owner.clone(), jid)
+            .await?
+            .ok_or_else(|| AppError::not_found("job not found"))?;
+        let retryable = matches!(
+            existing.record.status,
+            JobStatus::Failed | JobStatus::Cancelled
+        ) || (existing.record.status == JobStatus::Completed
+            && existing.record.failed_segments > 0);
+        if !retryable {
+            return Err(AppError::conflict(
+                "only failed, cancelled or partially completed jobs can be retried",
+            ));
+        }
+        existing
+    };
     let hash = compute_retry_base_hash(&existing)
         .await
         .map_err(AppError::conflict)?;
+    let jlock = s.job_lock(jid).await;
+    let _jguard = jlock.lock().await;
+    if s.running.lock().await.contains_key(&jid) {
+        return Err(AppError::conflict("任务仍在运行或停止中，请稍后重试"));
+    }
     match s
         .store
         .retry_incomplete(id.owner, jid, MAX_USER_NONTERMINAL_JOBS, hash)
@@ -848,16 +890,23 @@ pub(super) async fn retry_job(
 }
 
 async fn compute_retry_base_hash(e: &JobEntry) -> Result<Option<String>> {
-    let Some(target) = e.save_to.as_ref().filter(|_| e.save_root.is_some()) else {
+    let (Some(target), Some(root)) = (e.save_to.as_ref(), e.save_root.as_ref()) else {
         return Ok(None);
     };
-    match tokio::fs::symlink_metadata(target).await {
+    let Some(safe_parent) = verify_safe_existing_parent(root, target).await? else {
+        if e.overwrite {
+            bail!("overwrite target no longer exists");
+        }
+        return Ok(None);
+    };
+    let safe_target = safe_parent.join(target.file_name().context("output path has no filename")?);
+    match tokio::fs::symlink_metadata(&safe_target).await {
         Ok(m) => {
             ensure!(
                 m.is_file() && !m.file_type().is_symlink(),
                 "保存位置不是普通文件"
             );
-            let cur = file_sha256(target).await?;
+            let cur = file_sha256(&safe_target).await?;
             let ok = file_sha256(&e.output).await.is_ok_and(|h| h == cur)
                 || (e.overwrite && file_sha256(&e.input).await.is_ok_and(|h| h == cur))
                 || e.retry_base_hash.as_deref() == Some(cur.as_str());
@@ -921,6 +970,8 @@ pub(super) async fn delete_job(
     id: UserIdentity,
     Path(jid): Path<Uuid>,
 ) -> AppResult {
+    let jlock = s.job_lock(jid).await;
+    let _jguard = jlock.lock().await;
     if s.running.lock().await.contains_key(&jid) {
         return Err(AppError::conflict("任务仍在停止中，请稍后删除"));
     }

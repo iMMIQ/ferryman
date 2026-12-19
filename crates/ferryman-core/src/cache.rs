@@ -55,7 +55,7 @@ impl Cache {
     }
 
     fn path_of(&self, key: &str) -> PathBuf {
-        if key.len() >= 4 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             let (prefix, rest) = key.split_at(2);
             self.root.join(prefix).join(rest)
         } else {
@@ -87,5 +87,11 @@ mod tests {
         assert_eq!(cache.get("你好").await.as_deref(), Some("value"));
         let p = cache.path_of("ab/etc/passwd");
         assert!(p.starts_with(dir.path()));
+
+        // Long hex keys (> 255 bytes) and mixed-case hex keys hash safely without collision.
+        let long_hex = "a".repeat(300);
+        cache.put(&long_hex, "long-val").await;
+        assert_eq!(cache.get(&long_hex).await.as_deref(), Some("long-val"));
+        assert_ne!(cache.path_of("AABB"), cache.path_of("aabb"));
     }
 }

@@ -227,9 +227,14 @@ watch(
   { flush: "sync" },
 );
 watch(
-  () => [props.models.loaded.value, props.models.models.value] as const,
-  ([loaded, list]) => {
-    if (!loaded || locked.value) return;
+  () =>
+    [
+      props.models.loaded.value,
+      props.models.connected.value,
+      props.models.models.value,
+    ] as const,
+  ([loaded, connected, list]) => {
+    if (!loaded || !connected || locked.value) return;
     const stillValid = list.some((m) => m.target.id === s.model_id);
     if (!s.model_id || !stillValid) {
       s.model_id = list.find((m) => m.available)?.target.id || "";
@@ -743,7 +748,11 @@ defineExpose({ chooseFile, addDroppedFiles });
           </div>
 
           <div
-            v-if="models.loaded.value && !models.models.value.length"
+            v-if="
+              models.loaded.value &&
+              models.connected.value &&
+              !models.models.value.length
+            "
             class="model-empty-callout"
           >
             <div class="stack-sm" style="gap: 2px">

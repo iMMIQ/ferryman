@@ -86,6 +86,7 @@ async fn main() -> Result<()> {
     let target_lang = cli.target.trim().to_string();
     ensure!(!target_lang.is_empty(), "--target must not be empty");
     ensure!(cli.timeout > 0, "--timeout must be greater than 0");
+    ensure!(cli.limit != Some(0), "--limit must be greater than 0");
     if cli.input.is_dir() && cli.output.is_some() {
         bail!("--output cannot be combined with a directory input; use --in-place or drop both");
     }

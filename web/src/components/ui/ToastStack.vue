@@ -29,7 +29,7 @@ const { toasts, dismiss } = useToast();
         <button
           type="button"
           class="ghost icon-btn toast-close"
-          :aria-label="t('dialog.close', { title: '' })"
+          :aria-label="t('common.close')"
           @click="dismiss(item.id)"
         >
           <AppIcon name="close" :size="14" />

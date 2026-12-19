@@ -2,13 +2,12 @@
 
 use crate::cache::Cache;
 use crate::format::SegmentId;
-use crate::model_api::ModelTarget;
+use crate::model_api::{ModelTarget, RequestLimit};
 use crate::translate::{self, ChatClient};
 use anyhow::Result;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
 
 /// Install the process-wide `ring` crypto provider for `rustls` (idempotent).
 /// Sharing `ring` with `ferryman-web`'s AEAD cipher avoids compiling a second
@@ -48,7 +47,7 @@ pub struct Engine {
     cache: Option<Cache>,
     checkpoint: Option<Cache>,
     api_key: Option<String>,
-    request_limit: Option<Arc<Semaphore>>,
+    request_limit: Option<Arc<RequestLimit>>,
 }
 
 #[derive(Clone, Debug)]
@@ -102,7 +101,7 @@ impl Engine {
         self
     }
 
-    pub fn with_request_limit(mut self, limit: Arc<Semaphore>) -> Self {
+    pub fn with_request_limit(mut self, limit: Arc<RequestLimit>) -> Self {
         self.request_limit = Some(limit);
         self
     }

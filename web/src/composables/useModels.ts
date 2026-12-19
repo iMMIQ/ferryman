@@ -1,5 +1,5 @@
 import { computed, reactive, onMounted, onUnmounted } from "vue";
-import { api, json } from "../lib/api";
+import { api, isCancelled, json } from "../lib/api";
 import { errorText } from "../lib/format";
 import type { ModelsResponse } from "../lib/generated/ModelsResponse";
 import type { CustomModelRequest } from "../lib/generated/CustomModelRequest";
@@ -19,6 +19,8 @@ export function useModels() {
   });
 
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let loadCtrl: AbortController | null = null;
+  let loadSeq = 0;
   let disposed = false;
 
   const models = computed(() => state.data?.models ?? []);
@@ -33,34 +35,45 @@ export function useModels() {
       retryTimer = null;
       if (!disposed && !state.connected && !document.hidden) {
         void load().then((ok) => {
-          if (ok && discoveryEnabled.value) void discover();
+          if (!disposed && ok && discoveryEnabled.value) void discover();
         });
       }
     }, 5000);
   }
 
   async function load(): Promise<boolean> {
+    const seq = ++loadSeq;
+    loadCtrl?.abort();
+    const ctrl = (loadCtrl = new AbortController());
     try {
-      state.data = await api<ModelsResponse>("/api/models");
+      const data = await api<ModelsResponse>("/api/models", {
+        signal: ctrl.signal,
+      });
+      if (disposed || seq !== loadSeq) return false;
+      state.data = data;
       state.connected = true;
       state.loadError = "";
+      state.error = "";
       if (retryTimer) {
         clearTimeout(retryTimer);
         retryTimer = null;
       }
       return true;
     } catch (e) {
+      if (disposed || seq !== loadSeq || isCancelled(e)) return false;
       state.connected = false;
       state.loadError = errorText(e);
       scheduleRetry();
       return false;
     } finally {
-      state.loaded = true;
+      if (!disposed && seq === loadSeq) {
+        state.loaded = true;
+      }
     }
   }
 
   async function discover() {
-    if (!discoveryEnabled.value || state.pending) return;
+    if (disposed || !discoveryEnabled.value || state.pending) return;
     state.pending = true;
     state.error = "";
     try {
@@ -69,23 +82,24 @@ export function useModels() {
         json({}),
         240000,
       );
+      if (disposed) return;
       state.warnings = res.warnings;
       state.partial = res.partial;
       const ok = await load();
-      if (!ok) {
+      if (!disposed && !ok) {
         state.error = state.loadError;
       }
     } catch (e) {
-      state.error = errorText(e);
+      if (!disposed) state.error = errorText(e);
     } finally {
-      state.pending = false;
+      if (!disposed) state.pending = false;
     }
   }
 
   const onVis = () => {
     if (!document.hidden && !state.connected) {
       void load().then((ok) => {
-        if (ok && discoveryEnabled.value) void discover();
+        if (!disposed && ok && discoveryEnabled.value) void discover();
       });
     }
   };
@@ -93,11 +107,12 @@ export function useModels() {
   onMounted(async () => {
     document.addEventListener("visibilitychange", onVis);
     await load();
-    if (state.connected && discoveryEnabled.value) void discover();
+    if (!disposed && state.connected && discoveryEnabled.value) void discover();
   });
 
   onUnmounted(() => {
     disposed = true;
+    loadCtrl?.abort();
     if (retryTimer) clearTimeout(retryTimer);
     document.removeEventListener("visibilitychange", onVis);
   });
@@ -110,10 +125,12 @@ export function useModels() {
     reload: load,
     save: async (r: CustomModelRequest) => {
       await api("/api/models", json(r));
+      state.error = "";
       await load();
     },
     remove: async (id: string) => {
       await api(`/api/models/${encodeURIComponent(id)}`, { method: "DELETE" });
+      state.error = "";
       await load();
     },
     probe: (r: ProbeRequest) =>

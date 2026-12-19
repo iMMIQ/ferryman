@@ -12,7 +12,7 @@ parser.add_argument("kind", choices=["web"])
 parser.add_argument("image")
 args = parser.parse_args()
 container = subprocess.check_output([
-    "docker", "run", "--rm", "-d", "--runtime=runc", "-p", "127.0.0.1::8080",
+    "docker", "run", "-d", "--runtime=runc", "-p", "127.0.0.1::8080",
     "-e", "FERRYMAN_ALLOW_LOCAL_USER=true", "-e", "FERRYMAN_DATA_DIR=/tmp/ferryman",
     "-e", "FERRYMAN_MODEL_DISCOVERY_URL=", "-e", "LD_PRELOAD=",
     args.image,
@@ -39,4 +39,4 @@ try:
             time.sleep(1)
 finally:
     subprocess.run(["docker", "logs", container], check=False)
-    subprocess.run(["docker", "stop", container], check=False, stdout=subprocess.DEVNULL)
+    subprocess.run(["docker", "rm", "-f", container], check=False, stdout=subprocess.DEVNULL)

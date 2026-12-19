@@ -389,11 +389,28 @@ fn can_continue(
         })
 }
 
+fn is_cjk_join(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+    )
+}
+
 pub(super) fn join_lines(a: &str, b: &str) -> String {
     if let Some(h) = a.strip_suffix('-')
         && b.chars().next().is_some_and(char::is_lowercase)
     {
         return format!("{h}{b}");
+    }
+    if a.chars().last().is_some_and(is_cjk_join) && b.chars().next().is_some_and(is_cjk_join) {
+        return format!("{a}{b}");
     }
     format!("{a} {b}")
 }
@@ -444,18 +461,15 @@ fn sort_top_down(lines: &mut [RawLine]) {
 }
 
 fn find_two_column_gutter(lines: &[RawLine], media: MediaBoxGeo) -> Option<f64> {
-    if lines.len() < 4 {
-        return None;
-    }
     let page_w = (media.2 - media.0).max(1.0);
     let min_x = media.0 + page_w * 0.25;
     let max_x = media.0 + page_w * 0.75;
     let min_gutter = (page_w * 0.025).max(8.0);
 
-    // Collect narrow lines (< 60% of page width) to locate a clean vertical column gutter.
+    // Collect narrow horizontal lines (< 60% of page width) to locate a clean vertical column gutter.
     let narrow: Vec<&RawLine> = lines
         .iter()
-        .filter(|l| (l.x1 - l.x0) < page_w * 0.6)
+        .filter(|l| l.angle.abs() <= 0.1 && (l.x1 - l.x0) < page_w * 0.6)
         .collect();
     if narrow.len() < 4 {
         return None;

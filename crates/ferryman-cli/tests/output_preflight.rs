@@ -200,6 +200,12 @@ fn invalid_cli_formats_and_directory_options_fail_before_translation() {
         vec![
             "--input".into(),
             root.path().join("book.txt").to_string_lossy().into_owned(),
+            "--limit".into(),
+            "0".into(),
+        ],
+        vec![
+            "--input".into(),
+            root.path().join("book.txt").to_string_lossy().into_owned(),
             "--output".into(),
             root.path().to_string_lossy().into_owned(),
         ],

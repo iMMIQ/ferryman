@@ -31,13 +31,11 @@ export function t(
   params?: Record<string, string | number>,
 ): string {
   const dict = dictionaries[locale.value] ?? dictionaries["zh-CN"];
-  let text = dict[key] ?? dictionaries["zh-CN"][key] ?? key;
-  if (params) {
-    for (const [k, v] of Object.entries(params)) {
-      text = text.replaceAll(`{${k}}`, String(v));
-    }
-  }
-  return text;
+  const text = dict[key] ?? dictionaries["zh-CN"][key] ?? key;
+  if (!params) return text;
+  return text.replace(/\{(\w+)\}/g, (match, k: string) =>
+    Object.prototype.hasOwnProperty.call(params, k) ? String(params[k]) : match,
+  );
 }
 
 export function useI18n() {

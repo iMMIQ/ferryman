@@ -12,6 +12,7 @@ pub const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 180;
 pub const MAX_WEB_BATCH_SIZE: usize = 100;
 pub const MAX_WEB_CONTEXT_SEGMENTS: usize = 50;
 pub const MAX_CONCURRENCY: usize = 256;
+pub const MAX_BASE_URL_BYTES: usize = 2048;
 
 fn default_batch_size() -> usize {
     DEFAULT_BATCH_SIZE
@@ -105,10 +106,10 @@ impl ModelTarget {
         self.base_url = normalize_base_url(&self.base_url)?;
         self.model_id = self.model_id.trim().to_string();
         self.name = self.name.trim().to_string();
-        if self.model_id.is_empty() || self.model_id.len() > 512 {
+        if self.model_id.is_empty() || self.model_id.chars().count() > 512 {
             return Err(CoreError::InvalidModelConfig("请填写有效的模型 ID".into()));
         }
-        if self.name.is_empty() || self.name.len() > 512 {
+        if self.name.is_empty() || self.name.chars().count() > 512 {
             return Err(CoreError::InvalidModelConfig("请填写模型名称".into()));
         }
         if !(512..=2_000_000).contains(&self.context_length)
@@ -141,7 +142,92 @@ impl ModelTarget {
     }
 }
 
-type ModelLimitMap = HashMap<(String, String), (usize, Arc<Semaphore>)>;
+struct LimitState {
+    target: usize,
+    current: usize,
+    deficit: usize,
+}
+
+pub struct RequestLimit {
+    sem: Arc<Semaphore>,
+    state: Mutex<LimitState>,
+}
+
+pub struct RequestPermit {
+    limit: Arc<RequestLimit>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for RequestPermit {
+    fn drop(&mut self) {
+        let Some(permit) = self.permit.take() else {
+            return;
+        };
+        let mut st = self.limit.state.lock().expect("request limit state");
+        if st.deficit > 0 {
+            st.deficit -= 1;
+            st.current -= 1;
+            permit.forget();
+        } else {
+            drop(permit);
+        }
+    }
+}
+
+impl RequestLimit {
+    fn new(limit: usize) -> Self {
+        Self {
+            sem: Arc::new(Semaphore::new(limit)),
+            state: Mutex::new(LimitState {
+                target: limit,
+                current: limit,
+                deficit: 0,
+            }),
+        }
+    }
+
+    pub fn available_permits(&self) -> usize {
+        self.sem.available_permits()
+    }
+
+    fn set_limit(&self, limit: usize) {
+        let mut st = self.state.lock().expect("request limit state");
+        if st.target == limit {
+            return;
+        }
+        if limit > st.target {
+            let mut add = limit - st.target;
+            let cancel = add.min(st.deficit);
+            st.deficit -= cancel;
+            add -= cancel;
+            if add > 0 {
+                self.sem.add_permits(add);
+                st.current += add;
+            }
+        } else {
+            let reduce = st.target - limit;
+            let removed = self.sem.forget_permits(reduce);
+            st.current -= removed;
+            st.deficit += reduce - removed;
+        }
+        st.target = limit;
+    }
+
+    pub async fn acquire(self: &Arc<Self>) -> RequestPermit {
+        let permit = self
+            .sem
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("request limit semaphore stays open");
+        RequestPermit {
+            limit: self.clone(),
+            permit: Some(permit),
+        }
+    }
+}
+
+type ModelLimitMap = HashMap<(String, String, String), Arc<RequestLimit>>;
 
 #[derive(Default)]
 pub struct RequestLimits {
@@ -149,45 +235,50 @@ pub struct RequestLimits {
 }
 
 impl RequestLimits {
-    pub fn for_model(&self, target: &ModelTarget, limit: usize) -> Arc<Semaphore> {
+    pub fn for_model(&self, target: &ModelTarget, limit: usize) -> Arc<RequestLimit> {
+        self.for_scoped_model("", target, limit)
+    }
+
+    pub fn for_scoped_model(
+        &self,
+        scope: &str,
+        target: &ModelTarget,
+        limit: usize,
+    ) -> Arc<RequestLimit> {
         let limit = limit.clamp(1, MAX_CONCURRENCY);
         let mut models = self.models.lock().expect("request limit registry");
-        let key = (target.base_url.clone(), target.model_id.clone());
-        if let Some((cur, sem)) = models.get_mut(&key) {
-            if *cur == limit {
-                return sem.clone();
-            }
-            if Arc::strong_count(sem) > 1 {
-                if limit > *cur {
-                    sem.add_permits(limit - *cur);
-                    *cur = limit;
-                } else {
-                    let removed = sem.forget_permits(*cur - limit);
-                    *cur -= removed;
-                }
-                return sem.clone();
-            }
+        let key = (
+            scope.to_string(),
+            target.base_url.clone(),
+            target.model_id.clone(),
+        );
+        if let Some(existing) = models.get(&key)
+            && Arc::strong_count(existing) > 1
+        {
+            existing.set_limit(limit);
+            return existing.clone();
         }
         if models.len() >= 256 {
-            models.retain(|_, (_, sem)| Arc::strong_count(sem) > 1);
+            models.retain(|_, lim| Arc::strong_count(lim) > 1);
         }
-        let sem = Arc::new(Semaphore::new(limit));
-        models.insert(key, (limit, sem.clone()));
-        sem
+        let lim = Arc::new(RequestLimit::new(limit));
+        models.insert(key, lim.clone());
+        lim
     }
 }
 
-pub async fn acquire_limit(limit: &Arc<Semaphore>) -> OwnedSemaphorePermit {
-    limit
-        .clone()
-        .acquire_owned()
-        .await
-        .expect("request limit semaphore stays open")
+pub async fn acquire_limit(limit: &Arc<RequestLimit>) -> RequestPermit {
+    limit.acquire().await
 }
 
 pub fn normalize_base_url(value: &str) -> Result<String, CoreError> {
-    let mut url =
-        reqwest::Url::parse(value.trim()).map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
+    let trimmed = value.trim();
+    if trimmed.len() > MAX_BASE_URL_BYTES {
+        return Err(CoreError::InvalidUrl(format!(
+            "API 地址长度不能超过 {MAX_BASE_URL_BYTES} 字节"
+        )));
+    }
+    let mut url = reqwest::Url::parse(trimmed).map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
         || !url.username().is_empty()
@@ -208,7 +299,13 @@ pub fn normalize_base_url(value: &str) -> Result<String, CoreError> {
     }
     .to_string();
     url.set_path(&path);
-    Ok(url.to_string().trim_end_matches('/').to_string())
+    let normalized = url.to_string().trim_end_matches('/').to_string();
+    if normalized.len() > MAX_BASE_URL_BYTES {
+        return Err(CoreError::InvalidUrl(format!(
+            "API 地址长度不能超过 {MAX_BASE_URL_BYTES} 字节"
+        )));
+    }
+    Ok(normalized)
 }
 
 pub fn chat_url(endpoint: &str) -> String {
@@ -294,5 +391,40 @@ mod tests {
                 .validate_for_web()
                 .is_err()
         );
+        assert!(
+            normalize_base_url(&format!("https://api.example.com/{}", "a".repeat(2048))).is_err()
+        );
+        // Character count (not UTF-8 byte count) allows up to 512 CJK chars.
+        let mut cjk =
+            ModelTarget::from_endpoint("https://api.example.com/v1", &"模".repeat(300), 1);
+        cjk.name = "名".repeat(300);
+        assert!(cjk.validate().is_ok());
+    }
+
+    #[tokio::test]
+    async fn dynamic_request_limit_enforces_lowered_concurrency_when_in_flight() {
+        let limits = RequestLimits::default();
+        let target = ModelTarget::from_endpoint("https://api.example.com/v1", "m", 4);
+        let lim = limits.for_scoped_model("u1", &target, 4);
+        let p1 = acquire_limit(&lim).await;
+        let p2 = acquire_limit(&lim).await;
+        let p3 = acquire_limit(&lim).await;
+        let p4 = acquire_limit(&lim).await;
+        assert_eq!(lim.available_permits(), 0);
+
+        // Lower limit from 4 to 2 while all 4 permits are checked out.
+        let same = limits.for_scoped_model("u1", &target, 2);
+        assert!(Arc::ptr_eq(&lim, &same));
+        // Different scope stays isolated.
+        let other = limits.for_scoped_model("u2", &target, 4);
+        assert!(!Arc::ptr_eq(&lim, &other));
+        assert_eq!(other.available_permits(), 4);
+
+        drop(p1);
+        drop(p2);
+        assert_eq!(lim.available_permits(), 0);
+        drop(p3);
+        drop(p4);
+        assert_eq!(lim.available_permits(), 2);
     }
 }

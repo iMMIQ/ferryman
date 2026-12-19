@@ -187,14 +187,14 @@ async fn run_one_file(engine: &Engine, ctx: &BatchCtx, input: PathBuf) {
         let mut builder = tempfile::Builder::new();
         builder.prefix(".ferryman-tmp-");
         #[cfg(unix)]
-        {
+        let existing_perms = {
             use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::metadata(&out_path)
-                .ok()
-                .map(|m| m.permissions())
-                .unwrap_or_else(|| std::fs::Permissions::from_mode(0o666));
-            builder.permissions(perms);
-        }
+            let existing = std::fs::metadata(&out_path).ok().map(|m| m.permissions());
+            if existing.is_none() {
+                builder.permissions(std::fs::Permissions::from_mode(0o666));
+            }
+            existing
+        };
         let tmp = builder
             .tempfile_in(parent)
             .with_context(|| format!("create temporary output in {}", parent.display()))?;
@@ -202,6 +202,11 @@ async fn run_one_file(engine: &Engine, ctx: &BatchCtx, input: PathBuf) {
         drop(file);
         doc.write(&pairs, tmp_path.as_ref(), mode)
             .with_context(|| format!("write {}", out_path.display()))?;
+        #[cfg(unix)]
+        if let Some(perms) = existing_perms {
+            std::fs::set_permissions(&tmp_path, perms)
+                .with_context(|| format!("restore permissions on {}", out_path.display()))?;
+        }
         tmp_path
             .persist(&out_path)
             .with_context(|| format!("rename into place {}", out_path.display()))?;
@@ -485,6 +490,55 @@ mod tests {
             "Original line 1\nOriginal line 2\n"
         );
         assert!(!dir.path().join("doc.txt.ferryman-tmp").exists());
+        srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn atomic_write_succeeds_for_readonly_target_and_preserves_mode() {
+        use axum::{Router, routing::post};
+        use std::os::unix::fs::PermissionsExt;
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                r#"{"choices":[{"message":{"content":"<c1>译文</c1>"},"finish_reason":"stop"}]}"#
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        let srv = tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        crate::engine::ensure_tls_provider();
+        let target = crate::model_api::ModelTarget::from_endpoint(&url, "m", 1);
+        let engine = Engine::new(reqwest::Client::new(), target, "zh".into(), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("ro.txt");
+        std::fs::write(&src, "Hello\n").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let summary = run_batch_controlled(
+            &engine,
+            vec![src.clone()],
+            BatchOpts {
+                mode: OutputMode::Replace,
+                in_place: true,
+                output: None,
+                batch_size: 1,
+                context: 0,
+                limit: None,
+                prompt_char_budget: 0,
+            },
+            CancellationToken::new(),
+            Arc::new(|_| {}),
+        )
+        .await;
+        assert_eq!(summary.ok_files, 1, "failed={:?}", summary.failed_files);
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), "译文\n");
+        assert_eq!(
+            std::fs::metadata(&src).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
         srv.abort();
     }
 }

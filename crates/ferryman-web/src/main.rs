@@ -40,7 +40,7 @@ pub(crate) use http::{AppError, AppResult, UserIdentity};
 use storage::StorageKind;
 use store::{
     DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_TTL_SECONDS, JobStore, evict_user_caches,
-    sweep_terminal_jobs,
+    sweep_expired_submissions, sweep_terminal_jobs,
 };
 
 const MAX_DIRECTORY_FILES: usize = 1000;
@@ -58,6 +58,7 @@ const JOB_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 const JOB_SWEEP_BATCH: usize = 500;
 
 type SubmissionGateMap = HashMap<(String, Uuid), Arc<Mutex<()>>>;
+type JobLockMap = HashMap<Uuid, Arc<Mutex<()>>>;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -65,12 +66,23 @@ pub(crate) struct AppState {
     delegate_tickets: Arc<Mutex<HashMap<String, (HeaderValue, std::time::Instant)>>>,
     store: JobStore,
     running: Arc<Mutex<HashMap<Uuid, (u64, CancellationToken)>>>,
+    job_locks: Arc<Mutex<JobLockMap>>,
     submission_gates: Arc<Mutex<SubmissionGateMap>>,
     notify: Arc<Notify>,
     events: JobEventHub,
     request_limits: Arc<RequestLimits>,
     translation_client: reqwest::Client,
     config: Arc<Config>,
+}
+
+impl AppState {
+    pub(crate) async fn job_lock(&self, id: Uuid) -> Arc<Mutex<()>> {
+        let mut locks = self.job_locks.lock().await;
+        if locks.len() >= 256 {
+            locks.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        locks.entry(id).or_default().clone()
+    }
 }
 
 pub(crate) struct Config {
@@ -93,6 +105,8 @@ pub(crate) struct JobEntry {
     overwrite: bool,
     #[serde(default)]
     retry_base_hash: Option<String>,
+    #[serde(default)]
+    run_seq: u64,
     record: JobRecord,
 }
 
@@ -123,6 +137,7 @@ impl JobEntry {
             save_root: None,
             overwrite: false,
             retry_base_hash: None,
+            run_seq: 0,
             record: JobRecord {
                 id,
                 filename,
@@ -400,6 +415,7 @@ async fn serve() -> Result<()> {
         delegate_tickets: Arc::default(),
         store,
         running: Arc::default(),
+        job_locks: Arc::default(),
         submission_gates: Arc::default(),
         notify: Arc::new(Notify::new()),
         events: JobEventHub::default(),
@@ -425,6 +441,12 @@ async fn serve() -> Result<()> {
             if ret > 0 {
                 sweep_terminal_jobs(&sw, Duration::from_secs(ret)).await;
             }
+            let sub_ret = if ret > 0 {
+                ret
+            } else {
+                DEFAULT_JOB_RETENTION_SECONDS
+            };
+            sweep_expired_submissions(&sw, Duration::from_secs(sub_ret)).await;
             if cmax > 0 || cttl > 0 {
                 evict_user_caches(&sw.config.data_dir, cmax, Duration::from_secs(cttl)).await;
             }
@@ -520,6 +542,7 @@ mod tests {
             delegate_tickets: Arc::default(),
             store: JobStore::open(base.join("jobs.sqlite3")).await.unwrap(),
             running: Arc::default(),
+            job_locks: Arc::default(),
             submission_gates: Arc::default(),
             notify: Arc::new(Notify::new()),
             events: JobEventHub::default(),
@@ -755,7 +778,7 @@ mod tests {
         models::save(
             State(st.clone()),
             u(),
-            Json(req("https://a.test/v1", Some("secret"))),
+            Json(req("http://127.0.0.1:9999/v1", Some("secret"))),
         )
         .await
         .unwrap();
@@ -1082,6 +1105,170 @@ mod tests {
                 .unwrap();
             assert_eq!(res.status(), StatusCode::BAD_REQUEST, "field={field}");
         }
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn security_and_storage_regressions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = test_state(tmp.path()).await;
+        let user_docs = st.config.user_documents_dir.join("local-development-user");
+        std::fs::create_dir_all(&user_docs).unwrap();
+        let u = http::user_identity(&axum::http::HeaderMap::new(), true).unwrap();
+
+        // 1. Plaintext API key starting with `enc:v1:` must not brick model listing or saving.
+        let cipher = store::SecretCipher::default();
+        let stored_plain = cipher.encrypt("enc:v1:not-ciphertext").unwrap();
+        assert_eq!(
+            cipher.decrypt(&stored_plain).unwrap(),
+            "enc:v1:not-ciphertext"
+        );
+        models::save(
+            State(st.clone()),
+            UserIdentity {
+                uid: u.uid.clone(),
+                owner: u.owner.clone(),
+            },
+            Json(models::CustomModelRequest {
+                id: Some("custom:enc-prefix".into()),
+                name: "EncPrefix".into(),
+                base_url: "http://127.0.0.1:9999/v1".into(),
+                model_id: "m".into(),
+                api_key: Some("enc:v1:literal-key".into()),
+                adapter: ferryman::model_api::PromptAdapter::Generic,
+                context_length: 2048,
+                max_output_tokens: 768,
+                concurrency: 1,
+            }),
+        )
+        .await
+        .unwrap();
+        let list_resp = models::list(
+            State(st.clone()),
+            UserIdentity {
+                uid: u.uid.clone(),
+                owner: u.owner.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        assert_eq!(
+            st.store
+                .model(u.owner.clone(), "custom:enc-prefix".into())
+                .await
+                .unwrap()
+                .unwrap()
+                .api_key,
+            "enc:v1:literal-key"
+        );
+
+        // 2. Reject invalid custom model IDs and blocked cloud metadata destinations.
+        for bad_id in ["custom:", "custom:a/b"] {
+            let err = models::save(
+                State(st.clone()),
+                UserIdentity {
+                    uid: u.uid.clone(),
+                    owner: u.owner.clone(),
+                },
+                Json(models::CustomModelRequest {
+                    id: Some(bad_id.into()),
+                    name: "Bad".into(),
+                    base_url: "http://127.0.0.1:9999/v1".into(),
+                    model_id: "m".into(),
+                    api_key: None,
+                    adapter: ferryman::model_api::PromptAdapter::Generic,
+                    context_length: 2048,
+                    max_output_tokens: 768,
+                    concurrency: 1,
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "id={bad_id}");
+        }
+        for blocked_url in ["http://[fd00:ec2::254]/v1", "http://metadata.goog/v1"] {
+            let err = models::save(
+                State(st.clone()),
+                UserIdentity {
+                    uid: u.uid.clone(),
+                    owner: u.owner.clone(),
+                },
+                Json(models::CustomModelRequest {
+                    id: Some("custom:ssrf".into()),
+                    name: "SSRF".into(),
+                    base_url: blocked_url.into(),
+                    model_id: "m".into(),
+                    api_key: None,
+                    adapter: ferryman::model_api::PromptAdapter::Generic,
+                    context_length: 2048,
+                    max_output_tokens: 768,
+                    concurrency: 1,
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "url={blocked_url}");
+        }
+
+        // 3. Unicode search uses filename_lc in SQLite accurately.
+        let mut ue = test_entry(tmp.path().join("j-uni"), "alice", JobStatus::Completed, 200);
+        ue.record.filename = "ÜBER_文档.txt".into();
+        st.store.insert_batch(vec![ue], 10, None).await.unwrap();
+        let page = st
+            .store
+            .list_page("alice".into(), None, Some("üb".into()), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.jobs.len(), 1);
+        assert_eq!(page.jobs[0].filename, "ÜBER_文档.txt");
+
+        // 4. Symlinked parent directory escaping save_root is rejected by verify_safe_existing_parent.
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+            std::os::unix::fs::symlink(&outside, user_docs.join("escape")).unwrap();
+            assert!(
+                storage::verify_safe_existing_parent(
+                    &user_docs,
+                    &user_docs.join("escape").join("secret.txt")
+                )
+                .await
+                .is_err()
+            );
+        }
+
+        // 5. POST /api/jobs accepts save_storage=documents with empty save_path="".
+        let app = Router::new()
+            .route("/api/jobs", post(jobs::create_job))
+            .with_state(st.clone());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let boundary = "ferryman-root-save-boundary";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model_id\"\r\n\r\ncustom:enc-prefix\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"save_storage\"\r\n\r\ndocuments\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"save_path\"\r\n\r\n\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"root.txt\"\r\n\r\nhi\r\n\
+             --{boundary}--\r\n"
+        );
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/api/jobs"))
+            .header(
+                "Content-Type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let rec: JobRecord = resp.json().await.unwrap();
+        assert_eq!(rec.save_storage, Some(StorageKind::Documents));
+        assert_eq!(rec.save_path.as_deref(), Some("root.bilingual.txt"));
         srv.abort();
     }
 }

@@ -1,7 +1,7 @@
 //! SQLite single source of truth (jobs, models, receipts), AEAD API-key cipher, and sweeper.
 
 use super::jobs::{JobPhase, JobPhaseCounts};
-use super::models::StoredModel;
+use super::models::{ModelInfo, StoredModel};
 use super::{
     AppState, JOB_SWEEP_BATCH, JobEntry, JobRecord, JobStatus, StorageKind, now_epoch_seconds,
 };
@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 const SCHEMA_VERSION: i64 = 6;
 const ENC_PREFIX: &str = "enc:v1:";
+const PLAIN_PREFIX: &str = "plain:v1:";
 const ACTIVE_SQL: &str = "('queued','starting_model','translating','writing')";
 const TERMINAL_SQL: &str = "('completed','failed','cancelled')";
 pub(crate) const DEFAULT_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -42,6 +43,9 @@ impl SecretCipher {
     }
     pub(crate) fn encrypt(&self, plain: &str) -> Result<String> {
         let Some(key) = self.0.as_ref().filter(|_| !plain.is_empty()) else {
+            if plain.starts_with(ENC_PREFIX) || plain.starts_with(PLAIN_PREFIX) {
+                return Ok(format!("{PLAIN_PREFIX}{plain}"));
+            }
             return Ok(plain.into());
         };
         let mut nonce = [0u8; 12];
@@ -58,6 +62,9 @@ impl SecretCipher {
         ))
     }
     pub(crate) fn decrypt(&self, stored: &str) -> Result<String> {
+        if let Some(rest) = stored.strip_prefix(PLAIN_PREFIX) {
+            return Ok(rest.into());
+        }
         let Some(rest) = stored.strip_prefix(ENC_PREFIX) else {
             return Ok(stored.into());
         };
@@ -140,7 +147,7 @@ impl JobStore {
                     "BEGIN IMMEDIATE;
                      CREATE TABLE jobs(id TEXT PRIMARY KEY NOT NULL,owner TEXT NOT NULL,status TEXT NOT NULL,
                        failed_segments INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,
-                       updated_at INTEGER NOT NULL,data TEXT NOT NULL);
+                       updated_at INTEGER NOT NULL,filename_lc TEXT NOT NULL DEFAULT '',data TEXT NOT NULL);
                      CREATE INDEX jobs_owner_created_idx ON jobs(owner,created_at DESC,id DESC);
                      CREATE INDEX jobs_status_created_idx ON jobs(status,created_at,id);
                      CREATE INDEX jobs_owner_status_created_idx ON jobs(owner,status,created_at DESC,id DESC);
@@ -149,6 +156,33 @@ impl JobStore {
                 1..=5 => migrate_legacy_to_v6(c)?,
                 SCHEMA_VERSION => {}
                 v => bail!("unsupported job database schema {v}; expected {SCHEMA_VERSION}"),
+            }
+            let has_filename_lc: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='filename_lc')",
+                [],
+                |r| r.get(0),
+            )?;
+            if !has_filename_lc {
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute_batch(
+                    "ALTER TABLE jobs ADD COLUMN filename_lc TEXT NOT NULL DEFAULT '';",
+                )?;
+                let mut rows_to_update = Vec::new();
+                {
+                    let mut st = tx.prepare("SELECT id, data FROM jobs")?;
+                    let mut rows = st.query([])?;
+                    while let Some(r) = rows.next()? {
+                        let id: String = r.get(0)?;
+                        let data: String = r.get(1)?;
+                        if let Ok(entry) = serde_json::from_str::<JobEntry>(&data) {
+                            rows_to_update.push((id, entry.record.filename.to_lowercase()));
+                        }
+                    }
+                }
+                for (id, lc) in rows_to_update {
+                    tx.execute("UPDATE jobs SET filename_lc=?1 WHERE id=?2", params![lc, id])?;
+                }
+                tx.commit()?;
             }
             c.execute_batch(
                 "CREATE TABLE IF NOT EXISTS model_sources(owner TEXT NOT NULL,id TEXT NOT NULL,
@@ -167,6 +201,10 @@ impl JobStore {
                     "ALTER TABLE submissions ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;",
                 )?;
             }
+            c.execute(
+                "UPDATE submissions SET created_at=?1 WHERE created_at<=0",
+                [now_epoch_seconds() as i64],
+            )?;
             c.execute_batch(
                 "CREATE INDEX IF NOT EXISTS submissions_created_idx ON submissions(created_at);",
             )?;
@@ -203,6 +241,7 @@ impl JobStore {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn models(&self, owner: String) -> Result<Vec<StoredModel>> {
         let cipher = self.cipher.clone();
         self.call(move |c| {
@@ -218,6 +257,52 @@ impl JobStore {
                     Ok(m)
                 })
                 .collect()
+        })
+        .await
+    }
+
+    pub(crate) async fn model_infos(&self, owner: String) -> Result<Vec<ModelInfo>> {
+        self.call(move |c| {
+            let mut st =
+                c.prepare("SELECT definition FROM model_sources WHERE owner=?1 ORDER BY id")?;
+            let rows: Vec<String> = st
+                .query_map([owner], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            rows.into_iter()
+                .map(|raw| Ok(serde_json::from_str::<StoredModel>(&raw)?.info))
+                .collect()
+        })
+        .await
+    }
+
+    pub(crate) async fn model(&self, owner: String, id: String) -> Result<Option<StoredModel>> {
+        let cipher = self.cipher.clone();
+        self.call(move |c| {
+            let raw: Option<String> = c
+                .query_row(
+                    "SELECT definition FROM model_sources WHERE owner=?1 AND id=?2",
+                    params![owner, id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            raw.map(|s| {
+                let mut m: StoredModel = serde_json::from_str(&s)?;
+                m.api_key = cipher.decrypt(&m.api_key)?;
+                Ok(m)
+            })
+            .transpose()
+        })
+        .await
+    }
+
+    pub(crate) async fn count_custom_models(&self, owner: String) -> Result<usize> {
+        self.call(move |c| {
+            let n: i64 = c.query_row(
+                "SELECT COUNT(*) FROM model_sources WHERE owner=?1 AND source='custom'",
+                [owner],
+                |r| r.get(0),
+            )?;
+            Ok(n as usize)
         })
         .await
     }
@@ -381,6 +466,7 @@ impl JobStore {
                 if !e.save_to.as_ref().is_some_and(|p| busy.contains(p)) {
                     drop(rows);
                     drop(st);
+                    e.run_seq = e.run_seq.wrapping_add(1);
                     e.record.status = JobStatus::StartingModel;
                     e.record.error = None;
                     e.record.updated_at = now_epoch_seconds();
@@ -433,6 +519,7 @@ impl JobStore {
                 return Ok(RetryJobOutcome::AtLimit);
             }
             let now = now_epoch_seconds();
+            e.run_seq = e.run_seq.wrapping_add(1);
             e.retry_base_hash = hash;
             e.record.status = JobStatus::Queued;
             (
@@ -466,14 +553,9 @@ impl JobStore {
         limit: usize,
     ) -> Result<JobPage> {
         self.call(move |c| {
-            if let Some(ref q) = query
-                && !q.is_ascii()
-            {
-                return list_page_unicode(c, &owner, phase, q, cursor.as_ref(), limit);
-            }
             let like = query.as_deref().map(escape_like_pattern);
             let q_sql = if like.is_some() {
-                " AND lower(json_extract(data,'$.record.filename')) LIKE ?2 ESCAPE '\\'"
+                " AND filename_lc LIKE ?2 ESCAPE '\\'"
             } else {
                 ""
             };
@@ -508,7 +590,7 @@ impl JobStore {
             );
             let mut jobs: Vec<JobRecord> = if let Some(ref pat) = like {
                 let sql = format!(
-                    "SELECT data FROM jobs WHERE owner=?1{f} AND lower(json_extract(data,'$.record.filename')) LIKE ?2 ESCAPE '\\' AND (?3 IS NULL OR created_at<?3 OR (created_at=?3 AND id<?4)) ORDER BY created_at DESC,id DESC LIMIT ?5"
+                    "SELECT data FROM jobs WHERE owner=?1{f} AND filename_lc LIKE ?2 ESCAPE '\\' AND (?3 IS NULL OR created_at<?3 OR (created_at=?3 AND id<?4)) ORDER BY created_at DESC,id DESC LIMIT ?5"
                 );
                 let mut st = c.prepare(&sql)?;
                 st.query_map(params![owner, pat, cts, cid, (limit + 1) as i64], |r| r.get::<_, String>(0))?
@@ -593,92 +675,6 @@ impl JobStore {
     }
 }
 
-fn job_matches_phase(r: &JobRecord, phase: Option<JobPhase>) -> bool {
-    match phase {
-        None => true,
-        Some(JobPhase::Queued) => r.status == JobStatus::Queued,
-        Some(JobPhase::InProgress) => matches!(
-            r.status,
-            JobStatus::StartingModel | JobStatus::Translating | JobStatus::Writing
-        ),
-        Some(JobPhase::Completed) => r.status == JobStatus::Completed && r.failed_segments == 0,
-        Some(JobPhase::Partial) => r.status == JobStatus::Completed && r.failed_segments > 0,
-        Some(JobPhase::Cancelled) => r.status == JobStatus::Cancelled,
-        Some(JobPhase::Failed) => r.status == JobStatus::Failed,
-    }
-}
-
-fn list_page_unicode(
-    c: &Connection,
-    owner: &str,
-    phase: Option<JobPhase>,
-    query: &str,
-    cursor: Option<&JobCursor>,
-    limit: usize,
-) -> Result<JobPage> {
-    let needle = query.to_lowercase();
-    let mut st =
-        c.prepare("SELECT data FROM jobs WHERE owner=?1 ORDER BY created_at DESC,id DESC")?;
-    let mut rows = st.query([owner])?;
-    let mut counts = JobPhaseCounts::default();
-    let mut jobs = Vec::with_capacity(limit + 1);
-    let cursor_id = cursor.map(|x| x.id.to_string());
-    while let Some(r) = rows.next()? {
-        let raw: String = r.get(0)?;
-        let entry: JobEntry = serde_json::from_str(&raw)?;
-        let rec = entry.record;
-        if !rec.filename.to_lowercase().contains(&needle) {
-            continue;
-        }
-        counts.all += 1;
-        match rec.status {
-            JobStatus::Queued => counts.queued += 1,
-            JobStatus::StartingModel | JobStatus::Translating | JobStatus::Writing => {
-                counts.in_progress += 1;
-            }
-            JobStatus::Completed if rec.failed_segments == 0 => counts.completed += 1,
-            JobStatus::Completed => counts.partial += 1,
-            JobStatus::Cancelled => counts.cancelled += 1,
-            JobStatus::Failed => counts.failed += 1,
-        }
-        if !job_matches_phase(&rec, phase) {
-            continue;
-        }
-        if let (Some(cur), Some(cid)) = (cursor, cursor_id.as_deref()) {
-            let rec_id = rec.id.to_string();
-            let after_cursor = rec.created_at < cur.created_at
-                || (rec.created_at == cur.created_at && rec_id.as_str() < cid);
-            if !after_cursor {
-                continue;
-            }
-        }
-        if jobs.len() <= limit {
-            jobs.push(rec);
-        }
-    }
-    let total = match phase {
-        None => counts.all,
-        Some(JobPhase::Queued) => counts.queued,
-        Some(JobPhase::InProgress) => counts.in_progress,
-        Some(JobPhase::Completed) => counts.completed,
-        Some(JobPhase::Partial) => counts.partial,
-        Some(JobPhase::Cancelled) => counts.cancelled,
-        Some(JobPhase::Failed) => counts.failed,
-    };
-    let more = jobs.len() > limit;
-    jobs.truncate(limit);
-    let next_cursor = more.then(|| jobs.last()).flatten().map(|j| JobCursor {
-        created_at: j.created_at,
-        id: j.id,
-    });
-    Ok(JobPage {
-        jobs,
-        next_cursor,
-        total,
-        counts,
-    })
-}
-
 fn load_job(conn: &Connection, owner: Option<&str>, id: Uuid) -> Result<Option<JobEntry>> {
     let id_s = id.to_string();
     let raw: Option<String> = match owner {
@@ -703,9 +699,10 @@ fn count_active_conn(conn: &Connection, owner: &str) -> Result<usize> {
 
 fn upsert_job(conn: &Connection, e: &JobEntry) -> Result<()> {
     let (r, data) = (&e.record, serde_json::to_string(e)?);
-    let sql = "INSERT INTO jobs(id,owner,status,failed_segments,created_at,updated_at,data) VALUES (?1,?2,?3,?4,?5,?6,?7)
+    let filename_lc = r.filename.to_lowercase();
+    let sql = "INSERT INTO jobs(id,owner,status,failed_segments,created_at,updated_at,filename_lc,data) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
                ON CONFLICT(id) DO UPDATE SET status=excluded.status,failed_segments=excluded.failed_segments,
-               created_at=excluded.created_at,updated_at=excluded.updated_at,data=excluded.data";
+               created_at=excluded.created_at,updated_at=excluded.updated_at,filename_lc=excluded.filename_lc,data=excluded.data";
     conn.execute(
         sql,
         params![
@@ -715,6 +712,7 @@ fn upsert_job(conn: &Connection, e: &JobEntry) -> Result<()> {
             r.failed_segments as i64,
             r.created_at as i64,
             r.updated_at as i64,
+            filename_lc,
             data
         ],
     )?;
@@ -767,6 +765,7 @@ fn migrate_legacy_to_v6(conn: &mut Connection) -> Result<()> {
                 save_root: r.get::<_, Option<String>>("save_root")?.map(PathBuf::from),
                 overwrite: r.get::<_, i64>("overwrite")? != 0,
                 retry_base_hash: None,
+                run_seq: 0,
                 record: JobRecord {
                     id: Uuid::parse_str(&r.get::<_, String>("id")?)?,
                     filename: r.get("filename")?,
@@ -798,7 +797,7 @@ fn migrate_legacy_to_v6(conn: &mut Connection) -> Result<()> {
         "DROP TABLE jobs;
          CREATE TABLE jobs(id TEXT PRIMARY KEY NOT NULL,owner TEXT NOT NULL,status TEXT NOT NULL,
            failed_segments INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,
-           updated_at INTEGER NOT NULL,data TEXT NOT NULL);
+           updated_at INTEGER NOT NULL,filename_lc TEXT NOT NULL DEFAULT '',data TEXT NOT NULL);
          CREATE INDEX jobs_owner_created_idx ON jobs(owner,created_at DESC,id DESC);
          CREATE INDEX jobs_status_created_idx ON jobs(status,created_at,id);
          CREATE INDEX jobs_owner_status_created_idx ON jobs(owner,status,created_at DESC,id DESC);
@@ -858,6 +857,11 @@ pub(crate) async fn sweep_terminal_jobs(state: &AppState, retention: Duration) {
     if swept > 0 {
         info!(jobs = swept, "swept expired terminal jobs");
     }
+    sweep_expired_submissions(state, retention).await;
+}
+
+pub(crate) async fn sweep_expired_submissions(state: &AppState, retention: Duration) {
+    let cutoff = now_epoch_seconds().saturating_sub(retention.as_secs());
     if let Some(n) = state
         .store
         .delete_expired_submissions(cutoff)

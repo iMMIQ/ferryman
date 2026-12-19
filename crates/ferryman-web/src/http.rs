@@ -136,7 +136,9 @@ pub(crate) async fn capture_ticket(
 ) -> Response {
     if let (Ok(id), Some(t)) = (
         user_identity(req.headers(), s.config.allow_local_user),
-        req.headers().get("x-hc-user-ticket"),
+        req.headers()
+            .get("x-hc-user-ticket")
+            .filter(|v| v.to_str().is_ok_and(|s| !s.trim().is_empty())),
     ) {
         let mut map = s.delegate_tickets.lock().await;
         map.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(900));

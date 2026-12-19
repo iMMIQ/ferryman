@@ -4,6 +4,7 @@ import { useJobs } from "./composables/useJobs";
 import { useModels } from "./composables/useModels";
 import { useTheme } from "./composables/useTheme";
 import { useI18n } from "./composables/useI18n";
+import { phase } from "./lib/format";
 import JobsPanel from "./components/JobsPanel.vue";
 import SubmissionPanel from "./components/SubmissionPanel.vue";
 import ModelsPanel from "./components/ModelsPanel.vue";
@@ -100,13 +101,15 @@ const setInert = (v: boolean) => (el: Element) => {
 };
 
 // Dynamic document title reflecting active job progress
-let hadActive = false;
+let hadActiveIds: string[] = [];
 let titleDone = false;
 watch(
   () => [jobs.state.activeJobs, locale.value] as const,
   ([active]) => {
     if (active.length > 0) {
-      hadActive = true;
+      hadActiveIds = [
+        ...new Set([...hadActiveIds, ...active.map((j) => j.id)]),
+      ];
       titleDone = false;
       const running = active.find((j) => j.total > 0);
       if (running) {
@@ -118,14 +121,20 @@ watch(
       } else {
         document.title = `(${active.length}) Ferryman`;
       }
-    } else if (hadActive && document.hidden) {
-      hadActive = false;
-      titleDone = true;
-      document.title = t("jobs.titleDone");
+    } else if (hadActiveIds.length > 0 && document.hidden) {
+      const anySucceeded = hadActiveIds.some((id) => {
+        const j = jobs.state.byId[id];
+        if (!j) return false;
+        const p = phase(j);
+        return p === "completed" || p === "partial";
+      });
+      hadActiveIds = [];
+      titleDone = anySucceeded;
+      document.title = anySucceeded ? t("jobs.titleDone") : "Ferryman";
     } else if (titleDone && document.hidden) {
       document.title = t("jobs.titleDone");
     } else {
-      hadActive = false;
+      hadActiveIds = [];
       titleDone = false;
       document.title = "Ferryman";
     }
@@ -133,7 +142,13 @@ watch(
   { deep: true },
 );
 
+function focusHeading() {
+  heading.value?.focus({ preventScroll: true });
+}
+
 function onHashChange() {
+  const h = window.location.hash.replace(/^#/, "");
+  if (h !== "" && h !== "create" && h !== "jobs" && h !== "models") return;
   const next = readHash();
   if (next !== workspace.value) void navigate(next, false);
 }
@@ -202,7 +217,12 @@ onUnmounted(() => {
 </script>
 <template>
   <div class="app" :data-workspace="workspace">
-    <a class="skip-link" href="#workspace-title">{{ t("app.skip") }}</a>
+    <a
+      class="skip-link"
+      href="#workspace-title"
+      @click.prevent="focusHeading"
+      >{{ t("app.skip") }}</a
+    >
     <aside class="app-sidebar">
       <div class="brand-block row">
         <BrandLogo :size="36" />
@@ -311,7 +331,13 @@ onUnmounted(() => {
           <span class="connection-chip tabular">
             <span
               class="status-dot"
-              :class="models.connected.value ? 'ready' : ''"
+              :class="
+                !models.loaded.value
+                  ? ''
+                  : models.connected.value
+                    ? 'ready'
+                    : 'err'
+              "
             ></span>
             {{ connection }}
           </span>
@@ -374,7 +400,7 @@ onUnmounted(() => {
                 type="button"
                 class="ghost icon-btn btn-sm"
                 style="margin-left: auto"
-                :aria-label="t('dialog.close', { title: '' })"
+                :aria-label="t('common.close')"
                 @click="submitted = ''"
               >
                 <AppIcon name="close" :size="14" />

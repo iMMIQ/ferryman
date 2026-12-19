@@ -114,6 +114,20 @@ fn ignorable(ch: char) -> bool {
         || matches!(ch, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
+fn normalize_pdf_text(text: &str, keep_newlines: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\t' => out.push(' '),
+            '\n' if keep_newlines => out.push('\n'),
+            '\n' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 impl Fonts {
     pub(super) fn new(primary: PdfFont) -> Result<Self> {
         let mut fonts = vec![primary];
@@ -154,7 +168,8 @@ impl Fonts {
     }
 
     pub(super) fn shape(&self, text: &str) -> Result<Line> {
-        self.shape_dir(text, None)
+        let clean = normalize_pdf_text(text, false);
+        self.shape_dir(&clean, None)
     }
 
     fn shape_dir(&self, text: &str, base: Option<Level>) -> Result<Line> {
@@ -241,11 +256,14 @@ impl Fonts {
                             .copied()
                             .find(|&e| e > start)
                             .unwrap_or(part.len());
-                        if info.glyph_id == 0 && !part[start..end].chars().all(ignorable) {
-                            bail!(
-                                "PDF font lacks a shaped glyph for {:?}; set FERRYMAN_PDF_FALLBACK_FONTS",
-                                &part[start..end]
-                            );
+                        if info.glyph_id == 0 {
+                            if !part[start..end].chars().all(ignorable) {
+                                bail!(
+                                    "PDF font lacks a shaped glyph for {:?}; set FERRYMAN_PDF_FALLBACK_FONTS",
+                                    &part[start..end]
+                                );
+                            }
+                            continue;
                         }
                         let adv = pos.x_advance as f32 / upem;
                         width += adv as f64;
@@ -276,6 +294,8 @@ impl Fonts {
     }
 
     pub(super) fn layout(&self, text: &str, width: f64, height: f64, init: f64) -> Result<Layout> {
+        let clean = normalize_pdf_text(text, true);
+        let text = clean.as_str();
         let safe_init = if init.is_finite() && init > 0.0 {
             init.min(1000.0)
         } else {

@@ -53,6 +53,7 @@ fn resolve_docx_parts(zip: &ZipDoc) -> Result<Vec<usize>> {
                 .find(|n| {
                     n.is_element()
                         && n.tag_name().name() == "Relationship"
+                        && n.attribute("TargetMode") != Some("External")
                         && n.attribute("Type")
                             .is_some_and(|t| t.ends_with("/officeDocument"))
                 })
@@ -115,7 +116,10 @@ fn resolve_docx_parts(zip: &ZipDoc) -> Result<Vec<usize>> {
 }
 
 fn normalize_zip_rel(base_dir: &str, target: &str) -> String {
-    let target = target.replace('\\', "/");
+    let path = target.split(['#', '?']).next().unwrap_or(target);
+    let target = percent_encoding::percent_decode_str(path)
+        .decode_utf8_lossy()
+        .replace('\\', "/");
     let mut parts = Vec::new();
     let iter: Box<dyn Iterator<Item = &str>> = if let Some(abs) = target.strip_prefix('/') {
         Box::new(abs.split('/'))
@@ -498,5 +502,11 @@ mod tests {
         assert!(roxmltree::Document::parse(&edge_out_xml).is_ok());
         assert!(edge_out_xml.contains(r#"<w:br w:type="page"/>"#));
         assert!(edge_out_xml.contains("第一页") && edge_out_xml.contains("第二页"));
+
+        // Percent-encoded relationship targets decode to the underlying ZIP entry name.
+        assert_eq!(
+            normalize_zip_rel("word", "header%201.xml#frag"),
+            "word/header 1.xml"
+        );
     }
 }

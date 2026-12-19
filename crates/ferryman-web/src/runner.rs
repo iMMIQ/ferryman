@@ -54,25 +54,32 @@ pub(super) async fn job_worker(state: AppState, shutdown: CancellationToken) {
             );
             run_seq = run_seq.wrapping_add(1);
             let seq = run_seq;
+            let expected_run = entry.run_seq;
             {
-                let mut running = state.running.lock().await;
-                if running.contains_key(&id) {
+                let jlock = state.job_lock(id).await;
+                let _jguard = jlock.lock().await;
+                {
+                    let mut running = state.running.lock().await;
+                    if running.contains_key(&id) {
+                        continue;
+                    }
+                    running.insert(id, (seq, cancel.clone()));
+                }
+                let still_starting = matches!(
+                    state.store.get(entry.owner.clone(), id).await,
+                    Ok(Some(ref cur))
+                        if cur.record.status == JobStatus::StartingModel
+                            && cur.run_seq == expected_run
+                );
+                if !still_starting || cancel.is_cancelled() {
+                    let mut running = state.running.lock().await;
+                    if running.get(&id).is_some_and(|(s, _)| *s == seq) {
+                        running.remove(&id);
+                    }
                     continue;
                 }
-                running.insert(id, (seq, cancel.clone()));
+                state.events.emit_updated(&entry.owner, &entry.record);
             }
-            let still_starting = matches!(
-                state.store.get(entry.owner.clone(), id).await,
-                Ok(Some(ref cur)) if cur.record.status == JobStatus::StartingModel
-            );
-            if !still_starting {
-                let mut running = state.running.lock().await;
-                if running.get(&id).is_some_and(|(s, _)| *s == seq) {
-                    running.remove(&id);
-                }
-                continue;
-            }
-            state.events.emit_updated(&entry.owner, &entry.record);
             let st = state.clone();
             let sd = shutdown.clone();
             let task = active.spawn(async move {
@@ -84,6 +91,9 @@ pub(super) async fn job_worker(state: AppState, shutdown: CancellationToken) {
                         .is_ok_and(|m| m.is_file());
                     let msg = format!("{err:#}");
                     let _ = mutate_emit(&st, id, move |e| {
+                        if e.run_seq != expected_run || e.record.status == JobStatus::Queued {
+                            return false;
+                        }
                         e.record.result_available = avail;
                         if e.record.status != JobStatus::Cancelled {
                             e.record.status = JobStatus::Failed;
@@ -138,32 +148,35 @@ async fn run_job(
     shutdown: CancellationToken,
 ) -> Result<()> {
     let id = entry.record.id;
+    let expected_run = entry.run_seq;
     let span = tracing::info_span!("job", %id, owner = %entry.owner);
     async move {
         if shutdown.is_cancelled() && !cancel.is_cancelled() {
             return Ok(());
         }
-        if state
-            .store
-            .get(entry.owner.clone(), id)
-            .await?
-            .is_none_or(|e| e.record.status != JobStatus::StartingModel)
-        {
-            return Ok(());
+        match state.store.get(entry.owner.clone(), id).await? {
+            Some(cur)
+                if cur.record.status == JobStatus::StartingModel && cur.run_seq == expected_run => {
+            }
+            Some(cur) if cur.record.status == JobStatus::Cancelled => {
+                state.events.emit_updated(&entry.owner, &cur.record);
+                return Ok(());
+            }
+            _ => return Ok(()),
         }
         let mut target = entry
             .record
             .model
             .clone()
             .context("此任务缺少模型配置，请配置模型 API 后重新提交文档")?;
-        let (key, concurrency) =
+        let (key, concurrency, translation_client, is_custom) =
             super::models::resolve_execution(state, &entry.owner, &target).await?;
         target.concurrency = concurrency;
         if shutdown.is_cancelled() && !cancel.is_cancelled() {
             return Ok(());
         }
-        if !mutate_emit(state, id, |e| {
-            if e.record.status != JobStatus::StartingModel {
+        if !mutate_emit(state, id, move |e| {
+            if e.run_seq != expected_run || e.record.status != JobStatus::StartingModel {
                 return false;
             }
             e.record.status = JobStatus::Translating;
@@ -173,7 +186,14 @@ async fn run_job(
         {
             return Ok(());
         }
-        let limit = state.request_limits.for_model(&target, concurrency);
+        let limit_scope = if is_custom {
+            format!("custom:{}", entry.owner)
+        } else {
+            "discovered".to_string()
+        };
+        let limit = state
+            .request_limits
+            .for_scoped_model(&limit_scope, &target, concurrency);
         let cache = entry
             .record
             .settings
@@ -191,7 +211,7 @@ async fn run_job(
             .flatten();
         let prompt_char_budget = target.prompt_char_budget();
         let engine = Engine::new(
-            state.translation_client.clone(),
+            translation_client,
             target,
             entry.record.target.clone(),
             cache,
@@ -242,7 +262,9 @@ async fn run_job(
                     let _ = ps
                         .store
                         .mutate(id, move |e| {
-                            if e.record.status != JobStatus::Translating {
+                            if e.run_seq != expected_run
+                                || e.record.status != JobStatus::Translating
+                            {
                                 return false;
                             }
                             (
@@ -284,7 +306,7 @@ async fn run_job(
             let _ = state
                 .store
                 .mutate(id, move |e| {
-                    if e.record.status != JobStatus::Translating {
+                    if e.run_seq != expected_run || e.record.status != JobStatus::Translating {
                         return false;
                     }
                     if last_progress.total > 0 {
@@ -311,6 +333,9 @@ async fn run_job(
                 .await
                 .is_ok_and(|m| m.is_file());
             mutate_emit(state, id, move |e| {
+                if e.run_seq != expected_run || e.record.status == JobStatus::Queued {
+                    return false;
+                }
                 e.record.status = JobStatus::Cancelled;
                 e.record.result_available = avail;
                 if last_progress.total > 0 {
@@ -335,7 +360,7 @@ async fn run_job(
             bail!("{}", summary.failed_files[0].1);
         }
         if !mutate_emit(state, id, move |e| {
-            if e.record.status != JobStatus::Translating {
+            if e.run_seq != expected_run || e.record.status != JobStatus::Translating {
                 return false;
             }
             e.record.status = JobStatus::Writing;
@@ -353,6 +378,9 @@ async fn run_job(
             save_job_result(&entry).await?;
         }
         mutate_emit(state, id, move |e| {
+            if e.run_seq != expected_run || e.record.status != JobStatus::Writing {
+                return false;
+            }
             e.retry_base_hash = None;
             e.record.status = JobStatus::Completed;
             e.record.total = summary.translated + summary.failed;
@@ -424,11 +452,45 @@ pub(crate) async fn save_job_result(entry: &JobEntry) -> Result<()> {
             "保存位置在补译期间被修改，结果已保留在任务内，请下载后另存"
         );
     }
-    tokio::task::spawn_blocking(move || {
+    let src_output = entry.output.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
         if overwrite {
-            tmp_path.persist(target)
-        } else {
-            tmp_path.persist_noclobber(target)
+            tmp_path.persist(&target).map_err(|e| e.error)?;
+            return Ok(());
+        }
+        match tmp_path.persist_noclobber(&target) {
+            Ok(()) => Ok(()),
+            Err(pe)
+                if matches!(
+                    pe.error.kind(),
+                    std::io::ErrorKind::Unsupported
+                        | std::io::ErrorKind::InvalidInput
+                        | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)
+                {
+                    Ok(mut dst) => {
+                        let mut src = std::fs::File::open(&src_output)?;
+                        if let Err(err) =
+                            std::io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all())
+                        {
+                            let _ = std::fs::remove_file(&target);
+                            return Err(err.into());
+                        }
+                        drop(pe.path);
+                        Ok(())
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        bail!("output file already exists");
+                    }
+                    Err(err) => Err(err.into()),
+                }
+            }
+            Err(pe) => Err(pe.error.into()),
         }
     })
     .await??;

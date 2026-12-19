@@ -297,6 +297,7 @@ const zh = {
   "folder.invalidName": "请输入有效的文件夹名称",
 
   "dialog.close": "关闭{title}",
+  "common.close": "关闭",
   "time.justNow": "刚刚",
   "time.minutesAgo": "{n} 分钟前",
   "time.hoursAgo": "{n} 小时前",
@@ -624,6 +625,7 @@ const en: Record<MessageKey, string> = {
   "folder.invalidName": "Please enter a valid folder name",
 
   "dialog.close": "Close {title}",
+  "common.close": "Close",
   "time.justNow": "Just now",
   "time.minutesAgo": "{n}m ago",
   "time.hoursAgo": "{n}h ago",
@@ -949,6 +951,7 @@ const ja: Record<MessageKey, string> = {
   "folder.invalidName": "有効なフォルダ名を入力してください",
 
   "dialog.close": "{title}を閉じる",
+  "common.close": "閉じる",
   "time.justNow": "たった今",
   "time.minutesAgo": "{n} 分前",
   "time.hoursAgo": "{n} 時間前",

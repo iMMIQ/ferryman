@@ -1,15 +1,18 @@
 import { defineConfig, type Plugin } from "vite";
 import vue from "@vitejs/plugin-vue";
 import { readdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
 
 function precompressAssets(): Plugin {
+  let assetsDir = join(process.cwd(), "dist/web/assets");
   return {
     name: "ferryman-precompress-assets",
     apply: "build",
+    configResolved(config) {
+      assetsDir = resolve(config.root, config.build.outDir, "assets");
+    },
     async closeBundle() {
-      const assetsDir = join(process.cwd(), "dist/web/assets");
       let entries: string[];
       try {
         entries = await readdir(assetsDir);

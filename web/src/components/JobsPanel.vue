@@ -65,8 +65,13 @@ async function fetchDetail(id: string) {
     if (!terminal(d)) timer = setTimeout(() => void fetchDetail(id), 2500);
   } catch (e) {
     if (!isCancelled(e) && c === ctrl) {
-      detailError.value = errorText(e);
-      if (!(e instanceof ApiError && e.status === 404)) {
+      if (e instanceof ApiError && e.status === 404) {
+        detailId.value = null;
+        detailData.value = null;
+        detailError.value = "";
+        stop();
+      } else {
+        detailError.value = errorText(e);
         timer = setTimeout(() => void fetchDetail(id), 2500);
       }
     }
@@ -81,7 +86,15 @@ watch(detailId, (id) => {
 });
 watch(
   () => (detailId.value ? s.byId[detailId.value] : undefined),
-  (live) => live && (detailData.value = live),
+  (live, prev) => {
+    if (live) {
+      detailData.value = live;
+    } else if (prev && detailId.value) {
+      detailId.value = null;
+      detailData.value = null;
+      stop();
+    }
+  },
 );
 
 onMounted(() => {

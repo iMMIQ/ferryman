@@ -188,9 +188,11 @@ fn is_txt_section_header(line: &str) -> bool {
 }
 
 fn sanitize_timed_translation(text: &str) -> String {
-    text.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace("-->", "->")
+    let mut clean = text.replace("\r\n", "\n").replace('\r', "\n");
+    while clean.contains("-->") {
+        clean = clean.replace("-->", "->");
+    }
+    clean
         .lines()
         .filter(|l| !l.trim().is_empty())
         .collect::<Vec<_>>()
@@ -446,10 +448,11 @@ mod tests {
         assert_eq!(note_vtt.segments().len(), 1);
         assert_eq!(note_vtt.segments()[0].text, "Real cue");
         let vtt_arrow = note_vtt.render(
-            &HashMap::from([(note_vtt.segments()[0].id, "A --> B".into())]),
+            &HashMap::from([(note_vtt.segments()[0].id, "A ---> B ----> C".into())]),
             OutputMode::Replace,
         );
-        assert!(vtt_arrow.contains("A -> B"));
+        assert!(vtt_arrow.contains("A -> B -> C") && !vtt_arrow.contains("-->\nA"));
+        assert!(!vtt_arrow.lines().last().unwrap().contains("-->"));
 
         // .txt translates bracketed citations/speakers while keeping standalone [header].
         let txt_br = PlainDoc::parse(

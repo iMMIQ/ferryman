@@ -150,8 +150,25 @@ impl MdDoc {
                 }
                 Event::Text(text) if opaque == 0 && !text.trim().is_empty() => {
                     let raw = &source[range.clone()];
-                    let start = range.start + raw.len() - raw.trim_start().len();
+                    let mut start = range.start + raw.len() - raw.trim_start().len();
                     let end = range.end - (raw.len() - raw.trim_end().len());
+                    let block_start = block.as_ref().map_or(offset, |(r, _, _)| r.start);
+                    if start < end
+                        && start > block_start
+                        && source.as_bytes()[start].is_ascii_punctuation()
+                        && spans
+                            .last()
+                            .is_none_or(|prev: &Span| prev.range.end < start)
+                    {
+                        let bs = source.as_bytes()[block_start..start]
+                            .iter()
+                            .rev()
+                            .take_while(|&&b| b == b'\\')
+                            .count();
+                        if bs % 2 == 1 {
+                            start -= 1;
+                        }
+                    }
                     spans.push(Span {
                         range: start..end,
                         text: text.trim().to_owned(),
@@ -315,5 +332,27 @@ mod tests {
             .collect();
         let bq_out = bq_fn.render(&bq_tr, OutputMode::Bilingual);
         assert_eq!(bq_out.matches("[^q]:").count(), 1);
+
+        // Backslash-escaped GFM table pipes and ordered-list periods must not leave stray `\`.
+        let esc_tbl = MdDoc::parse("| Col |\n| --- |\n| a \\| b |\n".into());
+        let esc_tr: HashMap<_, _> = esc_tbl
+            .segments()
+            .iter()
+            .map(|s| (s.id, s.text.replace('b', "乙")))
+            .collect();
+        let rendered_tbl = esc_tbl.render(&esc_tr, OutputMode::Replace);
+        assert!(
+            rendered_tbl.contains("| a \\| 乙 |") && !rendered_tbl.contains("\\\\|"),
+            "rendered_tbl={rendered_tbl}"
+        );
+
+        let esc_num = MdDoc::parse("1\\. Item\n".into());
+        let num_tr: HashMap<_, _> = esc_num
+            .segments()
+            .iter()
+            .map(|s| (s.id, "第一项".into()))
+            .collect();
+        let rendered_num = esc_num.render(&num_tr, OutputMode::Replace);
+        assert!(!rendered_num.contains('\\'), "rendered_num={rendered_num}");
     }
 }

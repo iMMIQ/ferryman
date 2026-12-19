@@ -460,14 +460,26 @@ fn extract_html(html: &str) -> Result<(Option<usize>, Vec<Block>)> {
                 };
                 // Unwind any unclosed descendant blocks and suppress tags inside this element.
                 while s.stack.len() > pos + 1 {
-                    if let Some((orphan_id, _)) = s.stack.pop()
+                    if let Some((orphan_id, orphan_nested)) = s.stack.pop()
                         && !is_blank_html_text(&s.blocks[orphan_id].text)
                         && let Some(last_end) = s.blocks[orphan_id].ranges.last().map(|r| r.end)
                     {
-                        s.blocks[orphan_id].tag = "span".into();
-                        s.blocks[orphan_id].leaf = true;
-                        s.blocks[orphan_id].end =
-                            Some(advance_past_inline_close_tags(&hb, last_end));
+                        let insert_end = advance_past_inline_close_tags(&hb, last_end);
+                        if orphan_nested {
+                            let text = std::mem::take(&mut s.blocks[orphan_id].text);
+                            let ranges = std::mem::take(&mut s.blocks[orphan_id].ranges);
+                            s.blocks.push(Block {
+                                text,
+                                tag: "span".into(),
+                                leaf: true,
+                                end: Some(insert_end),
+                                ranges,
+                            });
+                        } else {
+                            s.blocks[orphan_id].tag = "span".into();
+                            s.blocks[orphan_id].leaf = true;
+                            s.blocks[orphan_id].end = Some(insert_end);
+                        }
                     }
                 }
                 let (id, nested) = s.stack.pop().unwrap();
@@ -480,9 +492,16 @@ fn extract_html(html: &str) -> Result<(Option<usize>, Vec<Block>)> {
                         let pos = if insert_inside { loc.start } else { loc.end };
                         s.blocks[id].end = Some(map_offset(&ob, pos));
                     } else if let Some(last_end) = s.blocks[id].ranges.last().map(|r| r.end) {
-                        s.blocks[id].tag = "span".into();
-                        s.blocks[id].leaf = true;
-                        s.blocks[id].end = Some(advance_past_inline_close_tags(&hb, last_end));
+                        let text = std::mem::take(&mut s.blocks[id].text);
+                        let ranges = std::mem::take(&mut s.blocks[id].ranges);
+                        let insert_end = advance_past_inline_close_tags(&hb, last_end);
+                        s.blocks.push(Block {
+                            text,
+                            tag: "span".into(),
+                            leaf: true,
+                            end: Some(insert_end),
+                            ranges,
+                        });
                     }
                 }
                 Ok(())
@@ -535,6 +554,28 @@ fn extract_html(html: &str) -> Result<(Option<usize>, Vec<Block>)> {
     rw.write(sanitized.as_bytes())?;
     rw.end()?;
     let mut state = Rc::try_unwrap(st).ok().unwrap().into_inner();
+    while let Some((orphan_id, orphan_nested)) = state.stack.pop() {
+        if !is_blank_html_text(&state.blocks[orphan_id].text)
+            && let Some(last_end) = state.blocks[orphan_id].ranges.last().map(|r| r.end)
+        {
+            let insert_end = advance_past_inline_close_tags(html, last_end);
+            if orphan_nested {
+                let text = std::mem::take(&mut state.blocks[orphan_id].text);
+                let ranges = std::mem::take(&mut state.blocks[orphan_id].ranges);
+                state.blocks.push(Block {
+                    text,
+                    tag: "span".into(),
+                    leaf: true,
+                    end: Some(insert_end),
+                    ranges,
+                });
+            } else {
+                state.blocks[orphan_id].tag = "span".into();
+                state.blocks[orphan_id].leaf = true;
+                state.blocks[orphan_id].end = Some(insert_end);
+            }
+        }
+    }
     for b in &mut state.blocks {
         b.text = html_escape::decode_html_entities(&b.text).into_owned();
         if b.text.trim().is_empty() {
@@ -548,7 +589,13 @@ fn spine_content_files(zip: &ZipDoc) -> Result<Vec<String>> {
     let container = zip
         .read_text("META-INF/container.xml")
         .context("EPUB missing META-INF/container.xml")?;
-    let container_doc = roxmltree::Document::parse(&container)?;
+    let container_doc = roxmltree::Document::parse_with_options(
+        &container,
+        roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        },
+    )?;
     let raw_opf_path = container_doc
         .descendants()
         .find(|n| {
@@ -568,7 +615,14 @@ fn spine_content_files(zip: &ZipDoc) -> Result<Vec<String>> {
     let opf_xml = zip
         .read_text(&opf_path)
         .with_context(|| format!("read OPF {opf_path}"))?;
-    let opf = roxmltree::Document::parse(&opf_xml).context("parse OPF")?;
+    let opf = roxmltree::Document::parse_with_options(
+        &opf_xml,
+        roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        },
+    )
+    .context("parse OPF")?;
     let items: HashMap<&str, (&str, &str, &str)> = opf
         .descendants()
         .filter(|n| n.has_tag_name("item"))
@@ -608,7 +662,12 @@ fn join_opf_path(dir: &str, href: &str) -> String {
         .decode_utf8_lossy()
         .replace('\\', "/");
     let mut parts = Vec::new();
-    for seg in dir.split('/').chain(dec.split('/')) {
+    let iter: Box<dyn Iterator<Item = &str>> = if let Some(abs) = dec.strip_prefix('/') {
+        Box::new(abs.split('/'))
+    } else {
+        Box::new(dir.split('/').chain(dec.split('/')))
+    };
+    for seg in iter {
         match seg {
             "" | "." => {}
             ".." => {
@@ -743,5 +802,34 @@ mod tests {
             .unwrap();
         let ch1_end = ch1.end.unwrap();
         assert!(edge_html[ch1_end..].starts_with("<ol>"));
+
+        // Unclosed block elements at EOF and mixed-content container reading order.
+        let unclosed_html = "<html><body><p>Para 1<p>Para 2</body></html>";
+        let (_, unclosed_blocks) = extract_html(unclosed_html).unwrap();
+        let unclosed_leaves: Vec<&str> = unclosed_blocks
+            .iter()
+            .filter(|b| b.leaf)
+            .map(|b| b.text.as_str())
+            .collect();
+        assert_eq!(unclosed_leaves, vec!["Para 1", "Para 2"]);
+
+        let mixed_html = "<html><body><div>Intro<p>Body</p>Outro</div></body></html>";
+        let (_, mixed_blocks) = extract_html(mixed_html).unwrap();
+        let mixed_leaves: Vec<&str> = mixed_blocks
+            .iter()
+            .filter(|b| b.leaf)
+            .map(|b| b.text.as_str())
+            .collect();
+        assert_eq!(mixed_leaves, vec!["Intro", "Body", "Outro"]);
+
+        // Leading `/` in OPF manifest href resolves from archive root.
+        assert_eq!(
+            join_opf_path("OEBPS", "/OEBPS/ch1.xhtml"),
+            "OEBPS/ch1.xhtml"
+        );
+        assert_eq!(
+            join_opf_path("OEBPS", "ch%201.xhtml#top"),
+            "OEBPS/ch 1.xhtml"
+        );
     }
 }

@@ -10,6 +10,8 @@ import {
   jobTimingHint,
   outputName,
 } from "../web/src/lib/format";
+import { t, useI18n } from "../web/src/composables/useI18n";
+import { dictionaries } from "../web/src/lib/i18n";
 import type { Job } from "../web/src/lib/types";
 
 let server: http.Server, origin: string;
@@ -125,4 +127,17 @@ test("jobTimingHint uses completed segments and excludes queue wait time", () =>
   // Queued for 600s, started translating at 1600, now is 1610 (10s elapsed, 50/100 completed -> 10s ETA)
   const hint = jobTimingHint(baseJob, 1610_000, 1600);
   assert.ok(hint.includes("10s"), `expected ~10s ETA, got ${hint}`);
+});
+
+test("i18n single-pass interpolation preserves placeholders inside values and has common.close", () => {
+  const { setLocale } = useI18n();
+  setLocale("en");
+  assert.equal(
+    t("create.exceedsLimit", { name: "{max}.txt", max: "512.0 MiB" }),
+    "{max}.txt: exceeds 512.0 MiB",
+  );
+  for (const loc of ["zh-CN", "en", "ja"] as const) {
+    assert.ok(dictionaries[loc]["common.close"]);
+  }
+  setLocale("zh-CN");
 });

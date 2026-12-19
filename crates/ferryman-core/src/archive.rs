@@ -129,13 +129,20 @@ pub(crate) fn read_entries<R: Read + Seek>(
     let mut seen = std::collections::HashSet::with_capacity(za.len());
     for i in 0..za.len() {
         let e = za.by_index(i)?;
-        ensure!(
-            e.enclosed_name().is_some(),
-            "archive contains unsafe entry path"
-        );
+        let Some(enclosed) = e.enclosed_name() else {
+            anyhow::bail!("archive contains unsafe entry path");
+        };
+        let canonical = enclosed
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
         let name = e.name().context("decode archive entry name")?.into_owned();
         ensure!(
-            seen.insert(name.clone()),
+            seen.insert(canonical),
             "archive contains duplicate entry: {name}"
         );
         let (is_dir, method) = (e.is_dir(), e.compression());
@@ -222,5 +229,21 @@ mod tests {
         unsafe_buf.set_position(0);
         let mut unsafe_za = ZipArchive::new(unsafe_buf).unwrap();
         assert!(read_entries(&mut unsafe_za, ArchiveLimits::default()).is_err());
+
+        // Canonical duplicate paths (word/document.xml vs ./word/document.xml) are rejected.
+        let mut dup_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut dup_buf);
+            zw.start_file("word/document.xml", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"a").unwrap();
+            zw.start_file("./word/document.xml", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"b").unwrap();
+            zw.finish().unwrap();
+        }
+        dup_buf.set_position(0);
+        let mut dup_za = ZipArchive::new(dup_buf).unwrap();
+        assert!(read_entries(&mut dup_za, ArchiveLimits::default()).is_err());
     }
 }

@@ -151,6 +151,41 @@ pub(crate) async fn ensure_safe_output_parent(root: &FsPath, target: &FsPath) ->
     Ok(cur)
 }
 
+pub(crate) async fn verify_safe_existing_parent(
+    root: &FsPath,
+    target: &FsPath,
+) -> Result<Option<PathBuf>> {
+    let root = tokio::fs::canonicalize(root).await?;
+    let rel = target
+        .parent()
+        .context("output path has no parent")?
+        .strip_prefix(&root)
+        .context("output path escapes the user directory")?;
+    let mut cur = root.clone();
+    for comp in rel.components() {
+        let Component::Normal(part) = comp else {
+            bail!("invalid output directory")
+        };
+        let next = cur.join(part);
+        match tokio::fs::symlink_metadata(&next).await {
+            Ok(m) => {
+                ensure!(
+                    m.is_dir() && !m.file_type().is_symlink(),
+                    "output parent is not a safe directory"
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        cur = tokio::fs::canonicalize(&next).await?;
+        ensure!(
+            cur.starts_with(&root),
+            "output directory escapes the user directory"
+        );
+    }
+    Ok(Some(cur))
+}
+
 pub(crate) async fn file_sha256(path: &FsPath) -> Result<String> {
     let (mut file, mut hasher, mut buf) = (
         tokio::fs::File::open(path).await?,

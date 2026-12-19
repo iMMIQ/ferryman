@@ -8,11 +8,16 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use ferryman::model_api::{MAX_CONCURRENCY, ModelTarget, PromptAdapter, normalize_base_url};
+use ferryman::model_api::{
+    DEFAULT_REQUEST_TIMEOUT_SECONDS, MAX_CONCURRENCY, ModelTarget, PromptAdapter,
+    normalize_base_url,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 use uuid::Uuid;
+
+const MAX_USER_CUSTOM_MODELS: usize = 128;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct StoredModel {
@@ -73,16 +78,16 @@ pub(crate) struct ProbeResponse {
     pub context_length: Option<u32>,
 }
 
-fn supported(m: &StoredModel) -> bool {
-    cfg!(feature = "lazycat") || m.info.source == "custom"
+fn supported_info(m: &ModelInfo) -> bool {
+    cfg!(feature = "lazycat") || m.source == "custom"
 }
 
-fn sorted(models: Vec<StoredModel>) -> Vec<ModelInfo> {
-    let mut out: Vec<_> = models
-        .into_iter()
-        .filter(supported)
-        .map(|m| m.info)
-        .collect();
+fn supported(m: &StoredModel) -> bool {
+    supported_info(&m.info)
+}
+
+fn sorted(models: Vec<ModelInfo>) -> Vec<ModelInfo> {
+    let mut out: Vec<_> = models.into_iter().filter(supported_info).collect();
     out.sort_by_key(|m| {
         (
             !m.available,
@@ -96,10 +101,9 @@ fn sorted(models: Vec<StoredModel>) -> Vec<ModelInfo> {
 async fn find_model(state: &AppState, owner: &str, id: &str) -> Result<Option<StoredModel>> {
     Ok(state
         .store
-        .models(owner.into())
+        .model(owner.into(), id.into())
         .await?
-        .into_iter()
-        .find(|m| supported(m) && m.info.target.id == id))
+        .filter(supported))
 }
 
 fn effective_concurrency(m: &StoredModel) -> Result<usize> {
@@ -132,7 +136,7 @@ pub(crate) async fn resolve_execution(
     state: &AppState,
     owner: &str,
     target: &ModelTarget,
-) -> Result<(String, usize)> {
+) -> Result<(String, usize, reqwest::Client, bool)> {
     let m = find_model(state, owner, &target.id)
         .await?
         .context("模型配置已移除，请重新选择模型并提交任务")?;
@@ -140,14 +144,28 @@ pub(crate) async fn resolve_execution(
         m.info.target.base_url == target.base_url,
         "模型 API 地址已更改，请重新提交任务"
     );
-    validate_destination(&target.base_url, false).await?;
-    Ok((m.api_key.clone(), effective_concurrency(&m)?))
+    let pinned = validate_destination(&target.base_url, true).await?;
+    let client = if let Some((host, addrs)) = pinned {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECONDS))
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(&host, &addrs)
+            .build()?
+    } else {
+        state.translation_client.clone()
+    };
+    Ok((
+        m.api_key.clone(),
+        effective_concurrency(&m)?,
+        client,
+        m.info.source == "custom",
+    ))
 }
 
 pub(super) async fn list(State(s): State<AppState>, id: UserIdentity) -> AppResult {
     let models = s
         .store
-        .models(id.owner)
+        .model_infos(id.owner)
         .await
         .map_err(|_| AppError::internal("无法读取模型配置"))?;
     Ok(Json(ModelsResponse {
@@ -168,7 +186,15 @@ pub(super) async fn save(
         return Err(AppError::bad("请指定大于 0 的请求并发上限"));
     }
     let mid = r.id.unwrap_or_else(|| format!("custom:{}", Uuid::new_v4()));
-    if !mid.starts_with("custom:") || mid.len() > 128 {
+    let Some(suffix) = mid.strip_prefix("custom:") else {
+        return Err(AppError::bad("无效的自定义模型 ID"));
+    };
+    if suffix.is_empty()
+        || mid.len() > 128
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
         return Err(AppError::bad("无效的自定义模型 ID"));
     }
     let mut target = ModelTarget {
@@ -188,6 +214,18 @@ pub(super) async fn save(
     let existing = find_model(&s, &id.owner, &target.id)
         .await
         .map_err(|_| AppError::internal("无法读取模型配置"))?;
+    if existing.is_none()
+        && s.store
+            .count_custom_models(id.owner.clone())
+            .await
+            .map_err(|_| AppError::internal("无法读取模型配置"))?
+            >= MAX_USER_CUSTOM_MODELS
+    {
+        return Err(AppError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("自定义模型数量已达上限（最多 {MAX_USER_CUSTOM_MODELS} 个）"),
+        ));
+    }
     let api_key = r.api_key.unwrap_or_else(|| {
         existing
             .filter(|m| m.info.target.base_url == target.base_url)
@@ -241,6 +279,7 @@ fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
         std::net::IpAddr::V6(v6) => {
             v6.is_unspecified()
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
                 || v6
                     .to_ipv4_mapped()
                     .is_some_and(|v4| v4.is_unspecified() || v4.is_link_local())
@@ -256,7 +295,10 @@ async fn validate_destination(
     let host = url.host_str().context("API 地址缺少主机名")?;
     let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
     ensure!(
-        host_lower != "metadata.google.internal" && host_lower != "metadata",
+        !matches!(
+            host_lower.as_str(),
+            "metadata.google.internal" | "metadata.goog" | "metadata"
+        ),
         "禁止访问元数据服务地址"
     );
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
@@ -457,7 +499,11 @@ async fn discover_models(
                 .host_str()
                 .is_some_and(|h| h.starts_with("app.") && h.ends_with(".lzcx"))
             {
-                let ticket = match headers.get("x-hc-user-ticket").cloned() {
+                let ticket = match headers
+                    .get("x-hc-user-ticket")
+                    .filter(|v| v.to_str().is_ok_and(|s| !s.trim().is_empty()))
+                    .cloned()
+                {
                     Some(t) => t,
                     None => state
                         .delegate_tickets
@@ -596,7 +642,9 @@ async fn discover_models(
                 if let Some(lim) = m.info.server_max_active {
                     let lim_usize = (lim as usize).min(MAX_CONCURRENCY);
                     m.info.target.concurrency = lim_usize;
-                    state.request_limits.for_model(&m.info.target, lim_usize);
+                    state
+                        .request_limits
+                        .for_scoped_model("discovered", &m.info.target, lim_usize);
                 }
                 if let Some(ctx) = h["max_context"]
                     .as_u64()
@@ -617,7 +665,7 @@ async fn discover_models(
         .save_models(id.owner.clone(), models, true, !partial)
         .await?;
     Ok(ModelsResponse {
-        models: sorted(state.store.models(id.owner.clone()).await?),
+        models: sorted(state.store.model_infos(id.owner.clone()).await?),
         discovery_enabled: true,
         partial,
         warnings,

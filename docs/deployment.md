@@ -13,7 +13,7 @@ No local GPU or embedded inference runtime is required.
 
 ### 1. Standalone Docker (Recommended for Self-Hosting)
 
-The standalone image ([`docker/Dockerfile`](../docker/Dockerfile), target `web`) builds `ferryman-web` with `--no-default-features` (no Lazycat discovery or ticket middleware), installs `ca-certificates`, `curl`, `fonts-noto-cjk`, `fonts-noto-core`, and `fonts-dejavu-core`, includes a `/healthz` `HEALTHCHECK`, and runs as the non-root `ferryman` user (UID/GID `10001`).
+The standalone image ([`docker/Dockerfile`](../docker/Dockerfile), target `web`) builds a statically linked musl `ferryman-web` binary with `--no-default-features` (no Lazycat discovery or ticket middleware) on top of `scratch`, bundles CA certificates and the required Noto/DejaVu PDF fonts under `/app/fonts`, runs a built-in `/healthz` `HEALTHCHECK` (`ferryman-web --healthcheck`), and runs as non-root UID/GID `10001`.
 
 ```bash
 cp .env.example .env

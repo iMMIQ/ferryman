@@ -7,7 +7,7 @@ use axum::middleware;
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use ferryman::engine::build_translation_client;
+use ferryman::engine::{build_translation_client, ensure_tls_provider};
 use ferryman::format::OutputMode;
 use ferryman::model_api::{
     DEFAULT_REQUEST_TIMEOUT_SECONDS, MAX_WEB_BATCH_SIZE, MAX_WEB_CONTEXT_SEGMENTS, ModelTarget,
@@ -143,7 +143,8 @@ impl JobEntry {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, ts_rs::TS)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum JobStatus {
     Queued,
@@ -172,12 +173,13 @@ impl JobStatus {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, ts_rs::TS)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 pub(crate) struct JobRecord {
     id: Uuid,
     filename: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
+    #[cfg_attr(feature = "ts-export", ts(optional = nullable))]
     model: Option<ModelTarget>,
     target: String,
     mode: OutputMode,
@@ -210,13 +212,15 @@ pub(crate) fn now_epoch_seconds() -> u64 {
         .as_secs()
 }
 
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 struct TranslationLimits {
     max_batch_size: usize,
     max_context_segments: usize,
 }
 
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 struct ClientConfig {
     formats: Vec<&'static str>,
     storages: Vec<StorageKind>,
@@ -282,9 +286,59 @@ fn init_tracing() {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn healthcheck_target(listen: &str) -> Result<std::net::SocketAddr> {
+    let addr: std::net::SocketAddr = listen
+        .parse()
+        .with_context(|| format!("invalid FERRYMAN_WEB_LISTEN address: {listen}"))?;
+    let ip = match addr.ip() {
+        std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        }
+        std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        }
+        ip => ip,
+    };
+    Ok(std::net::SocketAddr::new(ip, addr.port()))
+}
+
+fn run_healthcheck(listen: &str) -> Result<()> {
+    use std::io::{Read, Write};
+    let target = healthcheck_target(listen)?;
+    let timeout = Duration::from_secs(4);
+    let mut stream = std::net::TcpStream::connect_timeout(&target, timeout)
+        .with_context(|| format!("connect healthcheck {target}"))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let mut buf = [0u8; 64];
+    let n = stream.read(&mut buf)?;
+    let status_line = std::str::from_utf8(&buf[..n])
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("");
+    if status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200") {
+        Ok(())
+    } else {
+        anyhow::bail!("unhealthy response from {target}: {status_line:?}")
+    }
+}
+
+fn main() -> Result<()> {
+    if env::args().nth(1).as_deref() == Some("--healthcheck") {
+        let listen = env::var("FERRYMAN_WEB_LISTEN").unwrap_or_else(|_| "0.0.0.0:8080".into());
+        return run_healthcheck(&listen);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve())
+}
+
+async fn serve() -> Result<()> {
     init_tracing();
+    ensure_tls_provider();
     let listen = env::var("FERRYMAN_WEB_LISTEN").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let data_dir =
         PathBuf::from(env::var("FERRYMAN_DATA_DIR").unwrap_or_else(|_| "./ferryman-data".into()));
@@ -409,7 +463,12 @@ async fn main() -> Result<()> {
     #[cfg(feature = "lazycat")]
     let app = app.route("/api/models/discover", post(models::discover));
     let app = app
-        .fallback_service(ServeDir::new(web_dir).append_index_html_on_directories(true))
+        .fallback_service(
+            ServeDir::new(web_dir)
+                .precompressed_gzip()
+                .precompressed_br()
+                .append_index_html_on_directories(true),
+        )
         .layer(middleware::from_fn(http::response_headers));
     #[cfg(feature = "lazycat")]
     let app = app.layer(middleware::from_fn_with_state(
@@ -445,6 +504,7 @@ mod tests {
     use axum::extract::Path;
 
     async fn test_state(base: &std::path::Path) -> AppState {
+        ensure_tls_provider();
         let cfg = Config {
             data_dir: base.join("data"),
             user_documents_dir: base.join("documents"),
@@ -486,6 +546,7 @@ mod tests {
         e
     }
 
+    #[cfg(feature = "ts-export")]
     #[test]
     #[ignore = "run via bun run types:generate or types:check"]
     fn export_frontend_types() {
@@ -812,5 +873,43 @@ mod tests {
                 .as_deref(),
             Some("{\"jobs\":[]}")
         );
+    }
+
+    #[test]
+    fn healthcheck_target_and_probe() {
+        use std::io::{Read, Write};
+        assert_eq!(
+            healthcheck_target("0.0.0.0:8080").unwrap().to_string(),
+            "127.0.0.1:8080"
+        );
+        assert_eq!(
+            healthcheck_target("[::]:9090").unwrap().to_string(),
+            "[::1]:9090"
+        );
+        assert!(healthcheck_target("not-an-addr").is_err());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ok_server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 128];
+            let _ = s.read(&mut req);
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}")
+                .unwrap();
+        });
+        run_healthcheck(&addr.to_string()).unwrap();
+        ok_server.join().unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let err_server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 128];
+            let _ = s.read(&mut req);
+            s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        assert!(run_healthcheck(&addr.to_string()).is_err());
+        err_server.join().unwrap();
     }
 }

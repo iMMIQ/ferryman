@@ -12,16 +12,16 @@ use sha2::{Digest, Sha256};
 use std::path::{Component, Path as FsPath, PathBuf};
 use tokio::io::AsyncReadExt;
 
-#[derive(
-    Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, ts_rs::TS,
-)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum StorageKind {
     Documents,
     RemoteFs,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, ts_rs::TS)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SaveStrategy {
     SiblingSuffix,
@@ -41,13 +41,15 @@ pub(super) struct CreateDirectoryRequest {
     storage: StorageKind,
     path: String,
 }
-#[derive(Serialize, ts_rs::TS, PartialEq, Eq)]
+#[derive(Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum DocumentKind {
     Directory,
     File,
 }
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 pub(crate) struct DocumentEntry {
     name: String,
     path: String,
@@ -55,7 +57,8 @@ pub(crate) struct DocumentEntry {
     supported: bool,
     size: Option<u64>,
 }
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 pub(crate) struct DocumentListing {
     path: String,
     parent: Option<String>,

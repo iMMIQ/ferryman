@@ -20,7 +20,8 @@ pub(crate) struct StoredModel {
     pub api_key: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, ts_rs::TS)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 pub(crate) struct ModelInfo {
     pub target: ModelTarget,
     pub source: String,
@@ -34,7 +35,8 @@ pub(crate) struct ModelInfo {
     pub server_max_active: Option<u32>,
 }
 
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 pub(crate) struct ModelsResponse {
     pub models: Vec<ModelInfo>,
     pub discovery_enabled: bool,
@@ -42,7 +44,8 @@ pub(crate) struct ModelsResponse {
     pub warnings: Vec<String>,
 }
 
-#[derive(Deserialize, ts_rs::TS)]
+#[derive(Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 pub(crate) struct CustomModelRequest {
     pub id: Option<String>,
     pub name: String,
@@ -55,14 +58,16 @@ pub(crate) struct CustomModelRequest {
     pub concurrency: usize,
 }
 
-#[derive(Deserialize, ts_rs::TS)]
+#[derive(Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 pub(crate) struct ProbeRequest {
     pub base_url: String,
     pub api_key: Option<String>,
     pub id: Option<String>,
 }
 
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 pub(crate) struct ProbeResponse {
     pub models: Vec<String>,
     pub context_length: Option<u32>,

@@ -1,5 +1,5 @@
-# Configure regional crates.io mirrors in your user-level ~/.cargo/config.toml
-# rather than hardcoding them in the repository.
+# Configure regional crates.io mirrors or fast local linkers (e.g. lld/mold)
+# in your user-level ~/.cargo/config.toml rather than hardcoding them here.
 
 [net]
 git-fetch-with-cli = true

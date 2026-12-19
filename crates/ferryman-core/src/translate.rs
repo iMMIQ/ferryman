@@ -424,6 +424,7 @@ mod tests {
 
     #[test]
     fn prompt_adapters_build_expected_payloads() {
+        crate::engine::ensure_tls_provider();
         let client = reqwest::Client::new();
         let mut target = ModelTarget::from_endpoint("http://t/v1", "m", 1);
         let p = ChatClient {
@@ -477,6 +478,7 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", l.local_addr().unwrap());
         let srv = tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        crate::engine::ensure_tls_provider();
         let http = reqwest::Client::new();
         let target = ModelTarget::from_endpoint(&url, "m", 1);
         let cc = ChatClient {

@@ -159,6 +159,7 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
+        ferryman::engine::ensure_tls_provider();
         let client = reqwest::Client::new();
 
         let asset = client

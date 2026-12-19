@@ -11,7 +11,7 @@
     "test:smoke": "bun --bun playwright test --project=smoke",
     "format": "bun --bun prettier --write web/src web/index.html vite.config.ts tsconfig.json tests/ui.test.cjs tests/frontend.test.ts tests/web-smoke.test.cjs playwright.config.ts scripts/check-generated-types.mjs scripts/check-dependency-age.mjs scripts/check-docs.mjs tests/dependency-age.test.ts tests/docs-check.test.ts",
     "format:check": "bun --bun prettier --check web/src web/index.html vite.config.ts tsconfig.json tests/ui.test.cjs tests/frontend.test.ts tests/web-smoke.test.cjs playwright.config.ts scripts/check-generated-types.mjs scripts/check-dependency-age.mjs scripts/check-docs.mjs tests/dependency-age.test.ts tests/docs-check.test.ts",
-    "types:generate": "rm -rf web/src/lib/generated && cargo test -p ferryman-web --all-targets export_frontend_types -- --ignored",
+    "types:generate": "rm -rf web/src/lib/generated && cargo test -p ferryman-web --locked --no-default-features --features ts-export --bin ferryman-web export_frontend_types -- --ignored",
     "types:check": "bun scripts/check-generated-types.mjs",
     "docs:check": "bun scripts/check-docs.mjs",
     "deps:check-age": "bun scripts/check-dependency-age.mjs"

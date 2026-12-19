@@ -33,36 +33,37 @@ const NPM_REGISTRY_BASE = (
   process.env.NPM_REGISTRY_URL || "https://registry.npmjs.org"
 ).replace(/\/+$/, "");
 
+const FETCH_CONCURRENCY = 20;
+const FETCH_TIMEOUT_MS = 60_000;
+const FETCH_MAX_ATTEMPTS = 3;
+
 async function fetchText(url) {
-  // curl preserves standard proxy/NO_PROXY settings and bounds the entire body
-  // download, including retries, rather than just waiting for response headers.
-  const child = Bun.spawn(
-    [
-      "curl",
-      "--fail",
-      "--location",
-      "--silent",
-      "--show-error",
-      "--compressed",
-      "--user-agent",
-      "ferryman-dependency-audit",
-      "--max-time",
-      "60",
-      "--retry",
-      "2",
-      "--retry-all-errors",
-      url,
-    ],
-    { stdout: "pipe", stderr: "pipe" },
-  );
-  const [body, errors, status] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
-  if (status !== 0)
-    throw new Error(`${url}: ${errors.trim() || `curl exited ${status}`}`);
-  return body;
+  let lastError;
+  for (let attempt = 1; attempt <= FETCH_MAX_ATTEMPTS; attempt++) {
+    try {
+      const response = await fetch(url, {
+        headers: { "user-agent": "ferryman-dependency-audit" },
+        redirect: "follow",
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+      if (!response.ok) {
+        const retryable = response.status === 429 || response.status >= 500;
+        const err = new Error(`${url}: HTTP ${response.status}`);
+        if (!retryable) throw err;
+        lastError = err;
+      } else {
+        return await response.text();
+      }
+    } catch (error) {
+      lastError = error;
+    }
+    if (attempt < FETCH_MAX_ATTEMPTS) {
+      await Bun.sleep(500 * attempt);
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error(`${url}: ${String(lastError)}`);
 }
 
 export async function checkLocks(now = Date.now()) {
@@ -101,7 +102,7 @@ export async function checkLocks(now = Date.now()) {
     `Checking ${count} locked dependencies in ${queue.length} registry packages…`,
   );
   await Promise.all(
-    Array.from({ length: 6 }, async () => {
+    Array.from({ length: FETCH_CONCURRENCY }, async () => {
       while (queue.length) {
         const { ecosystem, name, versions } = queue.shift();
         try {

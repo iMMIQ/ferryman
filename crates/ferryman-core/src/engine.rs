@@ -10,10 +10,19 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+/// Install the process-wide `ring` crypto provider for `rustls` (idempotent).
+/// Sharing `ring` with `ferryman-web`'s AEAD cipher avoids compiling a second
+/// native C/ASM cryptography stack (`aws-lc-sys`).
+pub fn ensure_tls_provider() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 pub fn build_translation_client(
     timeout: Duration,
     bearer_token: Option<&str>,
 ) -> Result<reqwest::Client> {
+    ensure_tls_provider();
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none());

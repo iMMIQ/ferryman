@@ -7,7 +7,7 @@ export LC_ALL=C
 RUST_TARGET=x86_64-unknown-linux-gnu
 CROSS_PREFIX=x86_64-linux-gnu
 
-for tool in cargo rustup python3 readelf bun "$CROSS_PREFIX-gcc" "$CROSS_PREFIX-ar" "$CROSS_PREFIX-strip"; do
+for tool in cargo rustup python3 readelf bun "$CROSS_PREFIX-gcc" "$CROSS_PREFIX-ar"; do
     command -v "$tool" >/dev/null 2>&1 || { echo "missing build dependency: $tool (see docs/packaging.md)" >&2; exit 1; }
 done
 python3 -c 'import yaml' || { echo "install scripts/requirements-build.txt before building" >&2; exit 1; }
@@ -38,7 +38,9 @@ for pkg in fonts-noto-cjk fonts-noto-core fonts-dejavu-core; do
     cp "/usr/share/doc/$pkg/copyright" "$STAGE/fonts/$pkg.copyright"
 done
 
-bun install --frozen-lockfile
+if [ "${FERRYMAN_SKIP_BUN_INSTALL:-0}" != "1" ]; then
+    bun install --frozen-lockfile
+fi
 bun run build
 cp -R dist/web "$STAGE/assets"
 
@@ -46,9 +48,8 @@ rustup target add "$RUST_TARGET"
 env CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
     AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
-    cargo build --locked --release --target "$RUST_TARGET" --bin ferryman-web -p ferryman-web --no-default-features --features lazycat
-cp "$CARGO_TARGET_DIR/$RUST_TARGET/release/ferryman-web" "$STAGE/ferryman-web"
-"$CROSS_PREFIX-strip" "$STAGE/ferryman-web"
+    cargo build --locked --profile dist --target "$RUST_TARGET" --bin ferryman-web -p ferryman-web --no-default-features --features lazycat
+cp "$CARGO_TARGET_DIR/$RUST_TARGET/dist/ferryman-web" "$STAGE/ferryman-web"
 chmod 755 "$STAGE/ferryman-web"
 
 python3 scripts/check-artifacts.py write web "$STAGE"

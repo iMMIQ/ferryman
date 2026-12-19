@@ -43,6 +43,18 @@
       "matchManagers": ["cargo"],
       "matchPackageNames": ["rusqlite"],
       "allowedVersions": "0.43.x"
+    },
+    {
+      "description": "Hold tower-http to match reqwest 0.13 and avoid duplicate versions",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["tower-http"],
+      "allowedVersions": "0.6.x"
+    },
+    {
+      "description": "Hold sha2 to match lopdf 0.42 and avoid duplicate digest crates",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["sha2"],
+      "allowedVersions": "0.10.x"
     }
   ]
 }

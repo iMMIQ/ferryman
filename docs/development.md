@@ -55,7 +55,7 @@ bun run build
 
 ## Rust ↔ TypeScript Contracts (`ts-rs`)
 
-Wire types under `web/src/lib/generated/` are exported from Rust via `ts-rs`. **Do not edit generated files manually.**
+Wire types under `web/src/lib/generated/` are exported from Rust via `ts-rs` (behind the optional `ts-export` Cargo feature so production and CLI builds skip `ts-rs` macro expansion). **Do not edit generated files manually.**
 
 ```bash
 bun run types:generate  # Regenerate web/src/lib/generated/ after changing Rust DTOs
@@ -102,10 +102,11 @@ All routes are defined in [`crates/ferryman-web/src/main.rs`](../crates/ferryman
 Run the same checks enforced by [`.github/workflows/ci.yml`](../.github/workflows/ci.yml):
 
 ```bash
-# Rust checks (test both default standalone and lazycat features)
+# Rust checks (test standalone, lazycat, and optional ts-export features)
 cargo fmt --all -- --check
 cargo clippy --all-targets --locked --no-default-features -- -D warnings
 cargo clippy --all-targets --locked --no-default-features --features lazycat -- -D warnings
+cargo clippy --all-targets --locked --no-default-features --features ts-export -- -D warnings
 cargo test --all-targets --locked --no-default-features
 cargo test --all-targets --locked --no-default-features --features lazycat
 
@@ -135,7 +136,7 @@ Inspect Playwright failure traces from `playwright-report/` or `test-results/` w
 bun run deps:check-age
 ```
 
-- Requires Bun and `curl`. Missing publication dates, yanked crates, releases newer than 7 days, and checksum mismatches fail CI before installation or compilation.
+- Requires Bun. Missing publication dates, yanked crates, releases newer than 7 days, and checksum mismatches fail CI before installation or compilation.
 - [`deny.toml`](../deny.toml) enforces RustSec vulnerability advisories, license compliance (`LGPL-3.0-or-later`), yanked crate checks, and registry source restrictions via `cargo-deny`.
 - Always install existing dependencies with `bun install --frozen-lockfile` and commit lockfile updates alongside manifest changes.
 

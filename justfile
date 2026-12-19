@@ -30,13 +30,19 @@ types:
 # Run all fast static checks (mirrors CI without browser/Docker)
 check: check-rust check-web
 
-# Run Rust format, clippy (standalone + lazycat), and unit/integration tests
+# Run Rust format, clippy (standalone + lazycat + ts-export), and unit/integration tests
 check-rust:
     cargo fmt --all -- --check
     cargo clippy --all-targets --locked --no-default-features -- -D warnings
     cargo clippy --all-targets --locked --no-default-features --features lazycat -- -D warnings
-    cargo test --all-targets --locked --no-default-features
-    cargo test --all-targets --locked --no-default-features --features lazycat
+    cargo clippy --all-targets --locked --no-default-features --features ts-export -- -D warnings
+    if command -v cargo-nextest >/dev/null 2>&1; then \
+        cargo nextest run --all-targets --locked --no-default-features; \
+        cargo nextest run --all-targets --locked --no-default-features --features lazycat; \
+    else \
+        cargo test --all-targets --locked --no-default-features; \
+        cargo test --all-targets --locked --no-default-features --features lazycat; \
+    fi
 
 # Run frontend lint, format, typecheck, contract drift, doc drift, and Bun unit tests
 check-web:
@@ -66,3 +72,7 @@ test-smoke:
 docker-smoke tag="ferryman-web:standalone-check":
     docker build -f docker/Dockerfile --target web -t {{tag}} .
     python3 scripts/smoke-image.py web {{tag}}
+
+# Remove local debug artifacts and stale packaged outputs
+clean-artifacts:
+    rm -rf target/debug dist/*.lpk

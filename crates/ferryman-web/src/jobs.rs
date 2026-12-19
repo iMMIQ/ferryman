@@ -23,40 +23,49 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
-#[derive(Deserialize, Serialize, ts_rs::TS)]
+#[derive(Deserialize, Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 pub(crate) struct SourceSelection {
     storage: StorageKind,
     path: String,
 }
 
-#[derive(Deserialize, Serialize, ts_rs::TS)]
+#[derive(Deserialize, Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 pub(crate) struct CreateDirectoryJobsRequest {
     #[serde(default)]
-    #[ts(optional = nullable)]
+    #[cfg_attr(feature = "ts-export", ts(optional = nullable))]
     request_id: Option<Uuid>,
     #[serde(default)]
-    #[ts(as = "Option<Vec<SourceSelection>>", optional)]
+    #[cfg_attr(
+        feature = "ts-export",
+        ts(as = "Option<Vec<SourceSelection>>", optional)
+    )]
     sources: Vec<SourceSelection>,
     #[serde(default)]
-    #[ts(as = "Option<SaveStrategy>", optional)]
+    #[cfg_attr(feature = "ts-export", ts(as = "Option<SaveStrategy>", optional))]
     save_strategy: SaveStrategy,
     #[serde(default)]
-    #[ts(optional = nullable)]
+    #[cfg_attr(feature = "ts-export", ts(optional = nullable))]
     save_storage: Option<StorageKind>,
     #[serde(default)]
-    #[ts(optional = nullable)]
+    #[cfg_attr(feature = "ts-export", ts(optional = nullable))]
     save_path: Option<String>,
     #[serde(default)]
-    #[ts(optional = nullable)]
+    #[cfg_attr(feature = "ts-export", ts(optional = nullable))]
     model_id: Option<String>,
     target: String,
     mode: OutputMode,
     #[serde(default)]
-    #[ts(as = "Option<TranslationSettings>", optional)]
+    #[cfg_attr(
+        feature = "ts-export",
+        ts(as = "Option<TranslationSettings>", optional)
+    )]
     settings: TranslationSettings,
 }
 
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 pub(crate) struct DirectoryJobsResponse {
     jobs: Vec<JobRecord>,
     skipped_existing: usize,
@@ -65,7 +74,8 @@ pub(crate) struct DirectoryJobsResponse {
     skipped_generated: usize,
 }
 
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 pub(crate) struct PreviewFile {
     source_path: String,
     source_storage: StorageKind,
@@ -75,7 +85,8 @@ pub(crate) struct PreviewFile {
     skip_reason: Option<String>,
 }
 
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 pub(crate) struct SelectionPreview {
     files: Vec<PreviewFile>,
     eligible_count: usize,
@@ -93,7 +104,8 @@ pub(super) struct JobListQuery {
     q: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, ts_rs::TS)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum JobPhase {
     Queued,
@@ -116,7 +128,8 @@ impl JobPhase {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq, ts_rs::TS)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 pub(crate) struct JobPhaseCounts {
     pub(crate) all: usize,
     pub(crate) queued: usize,
@@ -127,14 +140,16 @@ pub(crate) struct JobPhaseCounts {
     pub(crate) failed: usize,
 }
 
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 pub(crate) struct JobListResponse {
     jobs: Vec<JobRecord>,
     next_cursor: Option<String>,
     total: usize,
     counts: JobPhaseCounts,
 }
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 pub(crate) struct ActiveJobsResponse {
     jobs: Vec<JobRecord>,
 }

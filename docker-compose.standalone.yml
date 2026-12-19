@@ -29,7 +29,7 @@ services:
       - ${FERRYMAN_DOCS_DIR:-./documents}:/documents
       - ${FERRYMAN_REMOTEFS_DIR:-./remotefs}:/remotefs
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      test: ["CMD", "/usr/local/bin/ferryman-web", "--healthcheck"]
       interval: 30s
       timeout: 5s
       start_period: 10s

@@ -69,6 +69,7 @@ async fn web_translates_with_external_models_and_official_prompt_adapters() {
             .unwrap(),
     );
     let origin = format!("http://{address}");
+    ferryman::engine::ensure_tls_provider();
     let client = reqwest::Client::new();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {

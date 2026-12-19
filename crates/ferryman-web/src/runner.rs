@@ -43,9 +43,10 @@ pub(super) async fn job_worker(state: AppState, shutdown: CancellationToken) {
             state.running.lock().await.insert(id, cancel.clone());
             state.events.emit_updated(&entry.owner, &entry.record);
             let st = state.clone();
+            let sd = shutdown.clone();
             let task = active.spawn(async move {
                 let output = entry.output.clone();
-                if let Err(err) = run_job(&st, entry, cancel).await {
+                if let Err(err) = run_job(&st, entry, cancel, sd).await {
                     warn!(%id, %err, "job failed");
                     let avail = tokio::fs::metadata(&output)
                         .await
@@ -82,10 +83,18 @@ pub(super) async fn job_worker(state: AppState, shutdown: CancellationToken) {
     }
 }
 
-async fn run_job(state: &AppState, entry: JobEntry, cancel: CancellationToken) -> Result<()> {
+async fn run_job(
+    state: &AppState,
+    entry: JobEntry,
+    cancel: CancellationToken,
+    shutdown: CancellationToken,
+) -> Result<()> {
     let id = entry.record.id;
     let span = tracing::info_span!("job", %id, owner = %entry.owner);
     async move {
+        if shutdown.is_cancelled() && !cancel.is_cancelled() {
+            return Ok(());
+        }
         if state
             .store
             .get(entry.owner.clone(), id)
@@ -102,6 +111,9 @@ async fn run_job(state: &AppState, entry: JobEntry, cancel: CancellationToken) -
         let (key, concurrency) =
             super::models::resolve_execution(state, &entry.owner, &target).await?;
         target.concurrency = concurrency;
+        if shutdown.is_cancelled() && !cancel.is_cancelled() {
+            return Ok(());
+        }
         if !mutate_emit(state, id, |e| {
             if e.record.status != JobStatus::StartingModel {
                 return false;
@@ -140,13 +152,39 @@ async fn run_job(state: &AppState, entry: JobEntry, cancel: CancellationToken) -
         .with_api_key(Some(key))
         .with_checkpoint(Cache::open(Some(entry.dir.join("checkpoint"))));
 
+        let run_cancel = cancel.child_token();
+        let sd_cancel = run_cancel.clone();
+        let sd_wait = shutdown.clone();
+        let sd_bridge = tokio::spawn(async move {
+            sd_wait.cancelled().await;
+            sd_cancel.cancel();
+        });
+
         let (tx, mut rx) = watch::channel(BatchProgress::default());
+        let final_rx = tx.subscribe();
         let (ps, po, mut pr) = (state.clone(), entry.owner.clone(), entry.record.clone());
         pr.status = JobStatus::Translating;
+        let p_cancel = run_cancel.clone();
         let p_task = tokio::spawn(async move {
             let mut last_db = Instant::now();
-            while rx.changed().await.is_ok() {
-                tokio::time::sleep(Duration::from_millis(350)).await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = p_cancel.cancelled() => break,
+                    res = rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    _ = p_cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(350)) => {}
+                }
+                if p_cancel.is_cancelled() {
+                    break;
+                }
                 let p = rx.borrow_and_update().clone();
                 (pr.total, pr.completed, pr.translated, pr.failed_segments) =
                     (p.total, p.completed, p.translated, p.failed);
@@ -184,13 +222,41 @@ async fn run_job(state: &AppState, entry: JobEntry, cancel: CancellationToken) -
                 limit: None,
                 prompt_char_budget,
             },
-            cancel.clone(),
+            run_cancel,
             Arc::new(move |p| {
                 tx.send_replace(p);
             }),
         )
         .await;
+        sd_bridge.abort();
         let _ = p_task.await;
+        let last_progress = final_rx.borrow().clone();
+
+        if shutdown.is_cancelled() && !cancel.is_cancelled() {
+            let _ = state
+                .store
+                .mutate(id, move |e| {
+                    if e.record.status != JobStatus::Translating {
+                        return false;
+                    }
+                    if last_progress.total > 0 {
+                        (
+                            e.record.total,
+                            e.record.completed,
+                            e.record.translated,
+                            e.record.failed_segments,
+                        ) = (
+                            last_progress.total,
+                            last_progress.completed,
+                            last_progress.translated,
+                            last_progress.failed,
+                        );
+                    }
+                    true
+                })
+                .await;
+            return Ok(());
+        }
 
         if cancel.is_cancelled() || summary.cancelled {
             let avail = tokio::fs::metadata(&entry.output)
@@ -199,6 +265,19 @@ async fn run_job(state: &AppState, entry: JobEntry, cancel: CancellationToken) -
             mutate_emit(state, id, move |e| {
                 e.record.status = JobStatus::Cancelled;
                 e.record.result_available = avail;
+                if last_progress.total > 0 {
+                    (
+                        e.record.total,
+                        e.record.completed,
+                        e.record.translated,
+                        e.record.failed_segments,
+                    ) = (
+                        last_progress.total,
+                        last_progress.completed,
+                        last_progress.translated,
+                        last_progress.failed,
+                    );
+                }
                 true
             })
             .await?;
@@ -207,11 +286,15 @@ async fn run_job(state: &AppState, entry: JobEntry, cancel: CancellationToken) -
         if !summary.failed_files.is_empty() {
             bail!("{}", summary.failed_files[0].1);
         }
-        if !mutate_emit(state, id, |e| {
+        if !mutate_emit(state, id, move |e| {
             if e.record.status != JobStatus::Translating {
                 return false;
             }
             e.record.status = JobStatus::Writing;
+            e.record.total = summary.translated + summary.failed;
+            e.record.completed = e.record.total;
+            e.record.translated = summary.translated;
+            e.record.failed_segments = summary.failed;
             true
         })
         .await?

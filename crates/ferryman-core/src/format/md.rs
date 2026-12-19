@@ -34,13 +34,15 @@ impl MdDoc {
         let first = source.lines().next().unwrap_or("").trim();
         let offset = if matches!(first, "---" | "+++") {
             let mut end = 0;
+            let mut closed = false;
             for (i, line) in source.split_inclusive('\n').enumerate() {
                 end += line.len();
                 if i > 0 && line.trim() == first {
+                    closed = true;
                     break;
                 }
             }
-            end
+            if closed { end } else { 0 }
         } else {
             0
         };
@@ -217,5 +219,10 @@ mod tests {
         assert!(bi.starts_with("---\ntitle: Keep\n---"));
         assert!(bi.contains("```rs\nlet x = 1;\n```"));
         assert_eq!(bi.matches("[^n]:").count(), 1);
+
+        // Leading horizontal rule without a closing delimiter must not swallow the document.
+        let hr_doc = MdDoc::parse("---\n\nParagraph after rule.\n".into());
+        assert_eq!(hr_doc.segments().len(), 1);
+        assert_eq!(hr_doc.segments()[0].text, "Paragraph after rule.");
     }
 }

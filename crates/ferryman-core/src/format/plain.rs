@@ -94,24 +94,33 @@ impl PlainDoc {
                     out.push(format!("{}\n{}", c.framing, c.text))
                 }
                 (PlainKind::Srt | PlainKind::Vtt, Some(t)) => {
+                    let clean = sanitize_timed_translation(t);
                     out.push(if bi {
-                        format!("{}\n{}\n{t}", c.framing, c.text)
+                        format!("{}\n{}\n{clean}", c.framing, c.text)
                     } else {
-                        format!("{}\n{t}", c.framing)
+                        format!("{}\n{clean}", c.framing)
                     });
                 }
                 (PlainKind::Ass, None) => out.push(format!("{}{}", c.framing, c.text)),
                 (PlainKind::Ass, Some(t)) => {
+                    let clean = sanitize_ass_translation(t);
                     out.push(if bi {
-                        format!("{}{}\\N{t}", c.framing, c.text)
+                        format!("{}{}\\N{clean}", c.framing, c.text)
                     } else {
-                        format!("{}{t}", c.framing)
+                        format!("{}{clean}", c.framing)
                     });
                 }
                 (PlainKind::Lrc | PlainKind::Txt, None) => {
                     out.push(format!("{}{}", c.framing, c.text))
                 }
-                (PlainKind::Lrc | PlainKind::Txt, Some(t)) => {
+                (PlainKind::Lrc, Some(t)) => {
+                    let clean = sanitize_lrc_translation(t);
+                    if bi {
+                        out.push(format!("{}{}", c.framing, c.text));
+                    }
+                    out.push(format!("{}{clean}", c.framing));
+                }
+                (PlainKind::Txt, Some(t)) => {
                     if bi {
                         out.push(format!("{}{}", c.framing, c.text));
                     }
@@ -153,6 +162,31 @@ impl Document for PlainDoc {
             context: 5,
         }
     }
+}
+
+fn sanitize_timed_translation(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn sanitize_ass_translation(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\\N")
+}
+
+fn sanitize_lrc_translation(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn parse_timed(norm: &str) -> Vec<Cue> {
@@ -317,5 +351,25 @@ mod tests {
             ),
             "[header]\nHello\n你好\n\nWorld\n"
         );
+
+        // Model newlines must not corrupt ASS, LRC, or SRT cue boundaries.
+        let ass_nl = ass.render(
+            &HashMap::from([(segs[0].id, "第一行\n第二行".into())]),
+            OutputMode::Replace,
+        );
+        assert!(ass_nl.contains("Dialogue: 0:00:01,{\\an5}第一行\\N第二行\n"));
+        assert!(!ass_nl.contains("第一行\n第二行"));
+
+        let lrc_nl = lrc.render(
+            &HashMap::from([(lrc.segments()[0].id, "歌词一\n歌词二".into())]),
+            OutputMode::Replace,
+        );
+        assert_eq!(lrc_nl, "[ti:Song]\n[00:01.00][00:02.00]歌词一 歌词二\n");
+
+        let srt_nl = srt.render(
+            &HashMap::from([(srt.segments()[0].id, "第一行\n\n第二行".into())]),
+            OutputMode::Replace,
+        );
+        assert!(srt_nl.contains("第一行\n第二行") && !srt_nl.contains("第一行\n\n第二行"));
     }
 }

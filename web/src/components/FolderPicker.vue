@@ -37,6 +37,7 @@ const s = reactive({
   loading: false,
   creating: false,
   error: "",
+  createError: "",
   paths: { documents: "", remote_fs: "" } as Record<Storage, string>,
 });
 const search = ref("");
@@ -49,7 +50,13 @@ let ctrl: AbortController | null = null;
 async function load(storage: Storage, path: string) {
   ctrl?.abort();
   const cur = (ctrl = new AbortController());
-  Object.assign(s, { storage, path, error: "", loading: true });
+  Object.assign(s, {
+    storage,
+    path,
+    error: "",
+    createError: "",
+    loading: true,
+  });
   try {
     const d = await api<Listing>(
       `/api/documents?${new URLSearchParams({ storage, path })}`,
@@ -78,6 +85,7 @@ watch(
     search.value = name.value = "";
     kind.value = "all";
     newFolder.value = false;
+    s.createError = "";
     const st =
       props.purpose === "save" && props.save ? props.save.storage : s.storage;
     void load(
@@ -135,6 +143,7 @@ const toggle = (e: Entry) => {
 const nav = (st: Storage, p: string) => {
   search.value = "";
   newFolder.value = false;
+  s.createError = "";
   void load(st, p);
 };
 function confirm() {
@@ -151,17 +160,17 @@ async function create() {
   if (s.creating || s.loading) return;
   const trimmed = name.value.trim();
   if (!trimmed || /[\\/]/.test(name.value) || [".", ".."].includes(trimmed))
-    return void (s.error = t("folder.invalidName"));
+    return void (s.createError = t("folder.invalidName"));
   const path = s.path ? `${s.path}/${trimmed}` : trimmed;
   s.creating = true;
-  s.error = "";
+  s.createError = "";
   try {
     await api("/api/documents/directories", json({ storage: s.storage, path }));
     await load(s.storage, path);
     newFolder.value = false;
     name.value = "";
   } catch (e) {
-    s.error = errorText(e);
+    s.createError = errorText(e);
   } finally {
     s.creating = false;
   }
@@ -267,6 +276,7 @@ async function create() {
         </button>
       </div>
       <div
+        v-if="purpose === 'source'"
         class="folder-kind-bar"
         role="group"
         :aria-label="t('folder.kindLabel')"
@@ -301,10 +311,22 @@ async function create() {
       <button type="submit" class="primary" :disabled="s.creating">
         {{ t("folder.create") }}
       </button>
-      <button type="button" :disabled="s.creating" @click="newFolder = false">
+      <button
+        type="button"
+        :disabled="s.creating"
+        @click="
+          newFolder = false;
+          s.createError = '';
+        "
+      >
         {{ t("folder.cancel") }}
       </button>
     </form>
+
+    <div v-if="s.createError" class="notice error" role="alert">
+      <AppIcon name="alert" :size="16" />
+      <span>{{ s.createError }}</span>
+    </div>
 
     <div v-if="s.error" class="notice error" role="alert">
       <AppIcon name="alert" :size="16" />

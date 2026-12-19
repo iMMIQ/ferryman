@@ -156,15 +156,25 @@ fn extract_html(html: &str) -> Result<(Option<usize>, Vec<Block>)> {
     let (s1, s2, s3, s4, s5) = (st.clone(), st.clone(), st.clone(), st.clone(), st.clone());
     let handlers = vec![
         element!(SUPPRESS_SEL, move |el| {
-            s1.borrow_mut().sup += 1;
-            let s = s1.clone();
-            let _ = el.on_end_tag(end_tag!(move |_| {
-                s.borrow_mut().sup -= 1;
-                Ok(())
-            }));
+            if el.can_have_content() {
+                let s = s1.clone();
+                if el
+                    .on_end_tag(end_tag!(move |_| {
+                        let mut st = s.borrow_mut();
+                        st.sup = st.sup.saturating_sub(1);
+                        Ok(())
+                    }))
+                    .is_ok()
+                {
+                    s1.borrow_mut().sup += 1;
+                }
+            }
             Ok(())
         }),
         element!(BLOCK_SEL, move |el| {
+            if !el.can_have_content() {
+                return Ok(());
+            }
             let mut s = s2.borrow_mut();
             if s.sup > 0 {
                 return Ok(());
@@ -364,5 +374,17 @@ mod tests {
                 assert!(html.contains("<em>") && !html.contains("Hello") && html.contains("你好"));
             }
         }
+
+        // Self-closing <svg/> must not permanently suppress subsequent paragraphs.
+        let (_, blocks) = extract_html(
+            r#"<html><body><svg width="10" height="10"/><p>After svg</p></body></html>"#,
+        )
+        .unwrap();
+        let leaves: Vec<&str> = blocks
+            .iter()
+            .filter(|b| b.leaf)
+            .map(|b| b.text.as_str())
+            .collect();
+        assert_eq!(leaves, vec!["After svg"]);
     }
 }

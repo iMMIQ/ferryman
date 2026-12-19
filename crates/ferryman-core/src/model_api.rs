@@ -196,11 +196,22 @@ pub fn normalize_base_url(value: &str) -> Result<String, CoreError> {
 }
 
 pub fn chat_url(endpoint: &str) -> String {
-    let endpoint = endpoint.trim_end_matches('/');
-    if endpoint.ends_with("/v1") {
-        format!("{endpoint}/chat/completions")
+    let trimmed = endpoint.trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") {
+        return trimmed.to_string();
+    }
+    if let Ok(url) = reqwest::Url::parse(trimmed) {
+        let path = url.path().trim_end_matches('/');
+        return if path.is_empty() {
+            format!("{trimmed}/v1/chat/completions")
+        } else {
+            format!("{trimmed}/chat/completions")
+        };
+    }
+    if trimmed.ends_with("/v1") {
+        format!("{trimmed}/chat/completions")
     } else {
-        format!("{endpoint}/v1/chat/completions")
+        format!("{trimmed}/v1/chat/completions")
     }
 }
 
@@ -217,6 +228,26 @@ mod tests {
         assert_eq!(
             normalize_base_url("https://api.example.com/v1/chat/completions").unwrap(),
             "https://api.example.com/v1"
+        );
+        assert_eq!(
+            chat_url("https://api.example.com"),
+            "https://api.example.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_url("https://api.example.com/v1"),
+            "https://api.example.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_url("https://open.bigmodel.cn/api/paas/v4"),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
+        assert_eq!(
+            chat_url("https://generativelanguage.googleapis.com/v1beta/openai"),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        assert_eq!(
+            chat_url("https://ark.cn-beijing.volces.com/api/v3/chat/completions"),
+            "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
         );
         assert!(normalize_base_url("ftp://example.com").is_err());
         assert!(normalize_base_url("https://user:pass@example.com").is_err());

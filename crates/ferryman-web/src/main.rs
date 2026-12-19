@@ -490,9 +490,6 @@ async fn serve() -> Result<()> {
         .await?;
     sweeper.abort();
     shutdown.cancel();
-    for tok in state.running.lock().await.values() {
-        tok.cancel();
-    }
     state.notify.notify_waiters();
     let _ = tokio::time::timeout(Duration::from_secs(10), worker).await;
     Ok(())
@@ -911,5 +908,139 @@ mod tests {
         });
         assert!(run_healthcheck(&addr.to_string()).is_err());
         err_server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_preserves_running_job_for_recovery_and_validates_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = test_state(tmp.path()).await;
+        let user_docs = st.config.user_documents_dir.join("local-development-user");
+        std::fs::create_dir_all(&user_docs).unwrap();
+        std::fs::write(user_docs.join("plain.txt"), "not a dir").unwrap();
+
+        // 1. Slow mock model server to verify graceful shutdown keeps job recoverable.
+        let model_app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                ""
+            }),
+        );
+        let ml = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let murl = format!("http://{}/v1", ml.local_addr().unwrap());
+        let msrv = tokio::spawn(async move { axum::serve(ml, model_app).await.unwrap() });
+
+        let u = UserIdentity {
+            uid: "local-development-user".into(),
+            owner: "alice".into(),
+        };
+        models::save(
+            State(st.clone()),
+            u,
+            Json(models::CustomModelRequest {
+                id: Some("custom:slow".into()),
+                name: "Slow".into(),
+                base_url: murl,
+                model_id: "m".into(),
+                api_key: None,
+                adapter: ferryman::model_api::PromptAdapter::Generic,
+                context_length: 2048,
+                max_output_tokens: 768,
+                concurrency: 1,
+            }),
+        )
+        .await
+        .unwrap();
+        let target = models::selected(&st, "alice", "custom:slow").await.unwrap();
+        let mut entry = test_entry(tmp.path().join("j-sd"), "alice", JobStatus::Queued, 100);
+        entry.record.model = Some(target);
+        let jid = entry.record.id;
+        st.store.insert_batch(vec![entry], 10, None).await.unwrap();
+
+        let sd = CancellationToken::new();
+        let worker = tokio::spawn(runner::job_worker(st.clone(), sd.clone()));
+        st.notify.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if st
+                    .store
+                    .get("alice".into(), jid)
+                    .await
+                    .unwrap()
+                    .is_some_and(|e| e.record.status == JobStatus::Translating)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        sd.cancel();
+        st.notify.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        let after_sd = st.store.get("alice".into(), jid).await.unwrap().unwrap();
+        assert_eq!(after_sd.record.status, JobStatus::Translating);
+        assert_eq!(st.store.recover_nonterminal().await.unwrap(), 1);
+        assert_eq!(
+            st.store
+                .get("alice".into(), jid)
+                .await
+                .unwrap()
+                .unwrap()
+                .record
+                .status,
+            JobStatus::Queued
+        );
+        msrv.abort();
+
+        // 2. HTTP validation for create_document_directory (file parent -> 400) & create_job invalid fields -> 400.
+        let app = Router::new()
+            .route(
+                "/api/documents/directories",
+                post(storage::create_document_directory),
+            )
+            .route("/api/jobs", post(jobs::create_job))
+            .with_state(st.clone());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        let dir_res = client
+            .post(format!("http://{addr}/api/documents/directories"))
+            .json(&json!({ "storage": "documents", "path": "plain.txt/sub" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dir_res.status(), StatusCode::BAD_REQUEST);
+
+        for (field, val) in [
+            ("mode", "invalid_mode"),
+            ("target", "   "),
+            ("save_storage", "invalid_storage"),
+        ] {
+            let boundary = "ferryman-test-boundary";
+            let body = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\n{val}\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nhi\r\n\
+                 --{boundary}--\r\n"
+            );
+            let res = client
+                .post(format!("http://{addr}/api/jobs"))
+                .header(
+                    "Content-Type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "field={field}");
+        }
+        srv.abort();
     }
 }

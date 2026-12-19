@@ -217,21 +217,35 @@ pub(super) fn normalize_cid_widths(doc: &mut lopdf::Document) {
             Ok(Object::Array(a)) => a.clone(),
             _ => continue,
         };
+        const MAX_CID: i64 = 65_535;
+        const MAX_CID_ENTRIES: usize = 65_536;
         let (mut widths, mut i) = (BTreeMap::new(), 0);
-        while i + 1 < entries.len() {
+        while i + 1 < entries.len() && widths.len() < MAX_CID_ENTRIES {
             let Ok(c) = entries[i].as_i64() else { break };
             if let Ok(wa) = entries[i + 1].as_array() {
                 for (j, w) in wa.iter().enumerate() {
-                    if let Some(v) = num(w) {
-                        widths.insert(c + j as i64, v);
+                    if widths.len() >= MAX_CID_ENTRIES {
+                        break;
+                    }
+                    if let (Some(g), Some(v)) = (c.checked_add(j as i64), num(w))
+                        && (0..=MAX_CID).contains(&g)
+                    {
+                        widths.insert(g, v);
                     }
                 }
                 i += 2;
             } else if let (Ok(last), Some(w)) =
                 (entries[i + 1].as_i64(), entries.get(i + 2).and_then(num))
             {
-                for g in c..=last {
-                    widths.insert(g, w);
+                let start = c.max(0);
+                let end = last.min(MAX_CID);
+                if start <= end {
+                    for g in start..=end {
+                        if widths.len() >= MAX_CID_ENTRIES {
+                            break;
+                        }
+                        widths.insert(g, w);
+                    }
                 }
                 i += 3;
             } else {

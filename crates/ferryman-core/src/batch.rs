@@ -128,6 +128,7 @@ async fn run_one_file(engine: &Engine, ctx: &BatchCtx, input: PathBuf) {
         .map(|unit| run_one_unit(engine, &ctx.unit_sem, unit))
         .buffer_unordered(ctx.concurrency);
     let mut pairs = Vec::new();
+    let mut cancelled = false;
     loop {
         match ctx.cancel.run_until_cancelled(in_flight.next()).await {
             Some(Some(Some(done))) => {
@@ -145,9 +146,14 @@ async fn run_one_file(engine: &Engine, ctx: &BatchCtx, input: PathBuf) {
             Some(None) => break,
             None => {
                 ctx.state.lock().unwrap().0.cancelled = true;
+                cancelled = true;
                 break;
             }
         }
+    }
+    if cancelled || ctx.cancel.is_cancelled() {
+        ctx.state.lock().unwrap().0.cancelled = true;
+        return;
     }
 
     pairs.sort_by_key(|(id, _)| *id);
@@ -393,5 +399,57 @@ mod tests {
             )
         );
         assert!(is_generated_output(&bi) && is_generated_output(&tr) && !is_generated_output(p));
+    }
+
+    #[tokio::test]
+    async fn cancelled_batch_does_not_write_or_overwrite_in_place() {
+        use axum::{Router, routing::post};
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                ""
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        let srv = tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        crate::engine::ensure_tls_provider();
+        let target = crate::model_api::ModelTarget::from_endpoint(&url, "m", 1);
+        let engine = Engine::new(reqwest::Client::new(), target, "zh".into(), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("doc.txt");
+        std::fs::write(&src, "Original line 1\nOriginal line 2\n").unwrap();
+        let cancel = CancellationToken::new();
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            c.cancel();
+        });
+        let summary = run_batch_controlled(
+            &engine,
+            vec![src.clone()],
+            BatchOpts {
+                mode: OutputMode::Replace,
+                in_place: true,
+                output: None,
+                batch_size: 1,
+                context: 0,
+                limit: None,
+                prompt_char_budget: 0,
+            },
+            cancel,
+            Arc::new(|_| {}),
+        )
+        .await;
+        assert!(summary.cancelled);
+        assert_eq!(summary.ok_files, 0);
+        assert_eq!(
+            std::fs::read_to_string(&src).unwrap(),
+            "Original line 1\nOriginal line 2\n"
+        );
+        assert!(!dir.path().join("doc.txt.ferryman-tmp").exists());
+        srv.abort();
     }
 }

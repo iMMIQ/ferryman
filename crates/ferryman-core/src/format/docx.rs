@@ -170,6 +170,29 @@ fn translated_run(run: &TextRun, text: &str) -> String {
     out
 }
 
+fn bilingual_content(text: &str) -> String {
+    let norm = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::new();
+    for part in norm.split_inclusive(['\n', '\t']) {
+        let ctrl = part.chars().last().filter(|c| matches!(c, '\n' | '\t'));
+        let body = if ctrl.is_some() {
+            &part[..part.len() - 1]
+        } else {
+            part
+        };
+        if !body.is_empty() {
+            out.push_str("<w:t xml:space=\"preserve\">");
+            out.push_str(&xml_escape(body));
+            out.push_str("</w:t>");
+        }
+        if let Some(c) = ctrl {
+            let tag = if c == '\n' { "br" } else { "tab" };
+            out.push_str(&format!("<w:{tag}/>"));
+        }
+    }
+    out
+}
+
 impl Document for DocxDoc {
     fn format_name(&self) -> &'static str {
         "docx"
@@ -206,8 +229,8 @@ impl Document for DocxDoc {
                         format!(
                             "<w:p xmlns:w=\"{W_NS}\"><w:pPr><w:spacing w:after=\"160\"/></w:pPr>\
                              <w:r><w:rPr><w:color w:val=\"6A6A9A\"/><w:i/><w:sz w:val=\"21\"/></w:rPr>\
-                             <w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
-                            xml_escape(text)
+                             {}</w:r></w:p>",
+                            bilingual_content(text)
                         ),
                     )],
                     OutputMode::Replace => {
@@ -255,7 +278,7 @@ mod tests {
             assert_eq!(segs[0].text, "Hello\tworld");
             assert_eq!(segs[1].text, "Box");
             doc.write(
-                &[(0, "你好\t世界".into()), (1, "文本框".into())],
+                &[(0, "你好\t世界\n第二行".into()), (1, "文本框".into())],
                 &output,
                 mode,
             )
@@ -266,10 +289,16 @@ mod tests {
                 .unwrap();
             assert!(roxmltree::Document::parse(&out_xml).is_ok());
             assert!(out_xml.contains("文本框"));
+            assert!(out_xml.contains("<w:tab") && out_xml.contains("<w:br"));
             if mode == OutputMode::Replace {
-                assert!(!out_xml.contains("Hello") && out_xml.contains("<w:tab"));
+                assert!(!out_xml.contains("Hello"));
             } else {
-                assert!(out_xml.contains("Hello") && out_xml.contains("你好\t世界"));
+                assert!(
+                    out_xml.contains("Hello")
+                        && out_xml.contains("你好")
+                        && out_xml.contains("世界")
+                        && out_xml.contains("第二行")
+                );
             }
         }
     }

@@ -241,6 +241,13 @@ pub(super) async fn create_document_directory(
         resolve_storage_path(&s.config, &id, r.storage, &path_for_api(parent_rel))
             .await
             .map_err(AppError::not_found)?;
+    if !tokio::fs::metadata(&parent)
+        .await
+        .map_err(AppError::not_found)?
+        .is_dir()
+    {
+        return Err(AppError::bad("parent path is not a directory"));
+    }
     let dest = parent.join(name);
     match tokio::fs::create_dir(&dest).await {
         Ok(()) => {}

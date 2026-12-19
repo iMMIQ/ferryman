@@ -18,7 +18,13 @@ import type {
   CreatedJobs,
 } from "../lib/types";
 import { api, json, isCancelled, uploadForm } from "../lib/api";
-import { bytes, pathLabel, errorText, outputName } from "../lib/format";
+import {
+  bytes,
+  pathLabel,
+  errorText,
+  outputName,
+  generateUuid,
+} from "../lib/format";
 import { t } from "../composables/useI18n";
 import { useToast } from "../composables/useToast";
 import AppIcon from "./ui/AppIcon.vue";
@@ -462,7 +468,7 @@ async function submit() {
     } else {
       const payload = JSON.stringify(cap.request);
       if (attempt?.payload !== payload)
-        attempt = { payload, id: crypto.randomUUID() };
+        attempt = { payload, id: generateUuid() };
       saveAttempt();
       const res = await api<CreatedJobs>(
         "/api/jobs/selection",

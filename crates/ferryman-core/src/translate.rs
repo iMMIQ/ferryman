@@ -227,8 +227,8 @@ pub(crate) async fn translate_batch_using(
     target: &str,
 ) -> Vec<Option<String>> {
     let prompt = client.batch_prompt(cues, context, target);
-    let (mut best, mut best_n, mut last_err, mut retry_after, mut overflow) =
-        (vec![None; cues.len()], 0, String::new(), None, false);
+    let (mut best, mut best_n, mut last_err, mut retry_after, mut overflow, mut fatal) =
+        (vec![None; cues.len()], 0, String::new(), None, false, false);
     for attempt in 0..MAX_ATTEMPTS {
         if attempt > 0 {
             tokio::time::sleep(retry_delay(attempt, retry_after)).await;
@@ -249,7 +249,7 @@ pub(crate) async fn translate_batch_using(
                 retry_after = ra;
             }
             ChatAttempt::Fatal(e, ov) => {
-                (overflow, last_err) = (ov, e);
+                (overflow, fatal, last_err) = (ov, !ov, e);
                 break;
             }
         }
@@ -257,11 +257,33 @@ pub(crate) async fn translate_batch_using(
     if best_n == 0 && !overflow {
         tracing::warn!(cues = cues.len(), error = %last_err, "batch produced no translations");
     }
+    if fatal {
+        return best;
+    }
     if cues.len() - best_n >= 2 && cues.len() > 1 {
-        let (l, r) = cues.split_at(cues.len() / 2);
-        let mut out = Box::pin(translate_batch_using(client, l, context, target)).await;
-        out.extend(Box::pin(translate_batch_using(client, r, context, target)).await);
-        out
+        if best_n > 0 {
+            let missing_indices: Vec<usize> =
+                (0..cues.len()).filter(|&i| best[i].is_none()).collect();
+            let missing_cues: Vec<&str> = missing_indices.iter().map(|&i| cues[i]).collect();
+            let recovered = Box::pin(translate_batch_using(
+                client,
+                &missing_cues,
+                context,
+                target,
+            ))
+            .await;
+            for (idx, tr) in missing_indices.into_iter().zip(recovered) {
+                if tr.is_some() {
+                    best[idx] = tr;
+                }
+            }
+            best
+        } else {
+            let (l, r) = cues.split_at(cues.len() / 2);
+            let mut out = Box::pin(translate_batch_using(client, l, context, target)).await;
+            out.extend(Box::pin(translate_batch_using(client, r, context, target)).await);
+            out
+        }
     } else if overflow && cues.len() == 1 {
         vec![translate_using(client, cues[0], target).await.ok()]
     } else {
@@ -496,6 +518,80 @@ mod tests {
         assert_eq!(
             translate_batch_using(&cc, &["one", "two"], &[], "zh").await,
             vec![Some("T:one".into()), Some("T:two".into())]
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn fatal_non_overflow_does_not_split_and_partial_preserves_succeeded() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c1 = calls.clone();
+        let app = Router::new()
+            .route(
+                "/auth/chat/completions",
+                post(move || {
+                    let c1 = c1.clone();
+                    async move {
+                        c1.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::UNAUTHORIZED, "invalid api key".to_string())
+                    }
+                }),
+            )
+            .route(
+                "/partial/chat/completions",
+                post(|Json(body): Json<Value>| async move {
+                    let prompt = body["messages"].as_array().unwrap().last().unwrap()["content"]
+                        .as_str()
+                        .unwrap();
+                    let reply = if prompt.contains("<c3>") {
+                        // First call: return only c1, omit c2 and c3
+                        "<c1>T:one</c1>".to_string()
+                    } else {
+                        // Retry call on missing cues: return both missing cues
+                        "<c1>T:two</c1>\n<c2>T:three</c2>".to_string()
+                    };
+                    (
+                        StatusCode::OK,
+                        json!({"choices":[{"message":{"content":reply},"finish_reason":"stop"}]})
+                            .to_string(),
+                    )
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", l.local_addr().unwrap());
+        let srv = tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        crate::engine::ensure_tls_provider();
+        let http = reqwest::Client::new();
+
+        let auth_target = ModelTarget::from_endpoint(&format!("{origin}/auth"), "m", 1);
+        let auth_cc = ChatClient {
+            client: &http,
+            target: &auth_target,
+            api_key: None,
+            limit: None,
+        };
+        let res = translate_batch_using(&auth_cc, &["a", "b", "c", "d"], &[], "zh").await;
+        assert_eq!(res, vec![None, None, None, None]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let partial_target = ModelTarget::from_endpoint(&format!("{origin}/partial"), "m", 1);
+        let partial_cc = ChatClient {
+            client: &http,
+            target: &partial_target,
+            api_key: None,
+            limit: None,
+        };
+        let res = translate_batch_using(&partial_cc, &["one", "two", "three"], &[], "zh").await;
+        assert_eq!(
+            res,
+            vec![
+                Some("T:one".into()),
+                Some("T:two".into()),
+                Some("T:three".into())
+            ]
         );
         srv.abort();
     }

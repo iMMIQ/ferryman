@@ -85,13 +85,19 @@ export function formatDuration(seconds: number): string {
   return remM ? `${h}h ${remM}m` : `${h}h`;
 }
 
-export function jobTimingHint(job: Job, nowMs = Date.now()): string {
+export function jobTimingHint(
+  job: Job,
+  nowMs = Date.now(),
+  startedAtSec?: number,
+): string {
   if (terminal(job) || job.status === "queued") return "";
-  const elapsed = Math.max(0, Math.floor(nowMs / 1000 - job.created_at));
-  if (job.translated > 0 && job.total > job.translated && elapsed >= 3) {
-    const rate = job.translated / elapsed;
+  const originSec = startedAtSec ?? job.created_at;
+  const elapsed = Math.max(0, Math.floor(nowMs / 1000 - originSec));
+  const done = Math.max(job.completed, job.translated);
+  if (done > 0 && job.total > done && elapsed >= 3) {
+    const rate = done / elapsed;
     if (rate > 0) {
-      const remaining = (job.total - job.translated) / rate;
+      const remaining = (job.total - done) / rate;
       if (Number.isFinite(remaining) && remaining < 86400) {
         return t("jobs.eta", { duration: formatDuration(remaining) });
       }
@@ -100,6 +106,28 @@ export function jobTimingHint(job: Job, nowMs = Date.now()): string {
   return elapsed >= 2
     ? t("jobs.elapsed", { duration: formatDuration(elapsed) })
     : "";
+}
+
+export function generateUuid(): string {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
+    return crypto.randomUUID();
+  }
+  const buf = new Uint8Array(16);
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.getRandomValues === "function"
+  ) {
+    crypto.getRandomValues(buf);
+  } else {
+    for (let i = 0; i < 16; i++) buf[i] = Math.floor(Math.random() * 256);
+  }
+  buf[6] = (buf[6]! & 0x0f) | 0x40;
+  buf[8] = (buf[8]! & 0x3f) | 0x80;
+  const hex = Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 export const outputName = (name: string, mode: string) => {

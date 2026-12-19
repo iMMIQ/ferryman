@@ -8,7 +8,7 @@ import {
   onMounted,
   onUnmounted,
 } from "vue";
-import { api, isCancelled } from "../lib/api";
+import { ApiError, api, isCancelled } from "../lib/api";
 import type { JobsStore } from "../composables/useJobs";
 import type { Job, Phase } from "../lib/types";
 import {
@@ -66,7 +66,9 @@ async function fetchDetail(id: string) {
   } catch (e) {
     if (!isCancelled(e) && c === ctrl) {
       detailError.value = errorText(e);
-      timer = setTimeout(() => void fetchDetail(id), 2500);
+      if (!(e instanceof ApiError && e.status === 404)) {
+        timer = setTimeout(() => void fetchDetail(id), 2500);
+      }
     }
   }
 }
@@ -472,9 +474,12 @@ async function requestNotifications() {
                 </div>
                 <div class="progress-meta muted tabular">
                   <span class="progress-label">{{ progressText(item) }}</span>
-                  <span v-if="jobTimingHint(item, nowMs)">{{
-                    jobTimingHint(item, nowMs)
-                  }}</span>
+                  <span
+                    v-if="jobTimingHint(item, nowMs, s.startedAt[item.id])"
+                    >{{
+                      jobTimingHint(item, nowMs, s.startedAt[item.id])
+                    }}</span
+                  >
                 </div>
               </div>
             </td>

@@ -26,11 +26,13 @@ export function useJobs() {
     },
     pending: {} as Record<string, boolean>,
     errors: {} as Record<string, string>,
+    startedAt: {} as Record<string, number>,
   });
 
   const ctrls: Record<string, AbortController | undefined> = {};
   let sse: EventSource | null = null;
   let sseLive = false;
+  let hadSseDisconnect = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
@@ -39,8 +41,18 @@ export function useJobs() {
     const live = new Map(state.activeJobs.map((j) => [j.id, j]));
     return items.map((j) => live.get(j.id) ?? j);
   };
+  const trackStart = (prev: Job | undefined, next: Job) => {
+    if (terminal(next)) {
+      delete state.startedAt[next.id];
+    } else if (prev?.status === "queued" && next.status !== "queued") {
+      state.startedAt[next.id] = Math.floor(Date.now() / 1000);
+    }
+  };
   const remember = (items: Job[]) =>
-    items.forEach((j) => (state.byId[j.id] = j));
+    items.forEach((j) => {
+      trackStart(state.byId[j.id], j);
+      state.byId[j.id] = j;
+    });
 
   function notifyTransition(prev: Job | undefined, next: Job) {
     if (!prev || terminal(prev) || !terminal(next)) return;
@@ -167,6 +179,7 @@ export function useJobs() {
       });
       if (action === "delete") {
         delete state.byId[id];
+        delete state.startedAt[id];
         toast.info(t("jobs.toastDeleted"));
       } else if (action === "retry") {
         toast.info(t("jobs.toastRetried"));
@@ -194,12 +207,18 @@ export function useJobs() {
     try {
       sse = new EventSource("/api/jobs/events");
       sse.addEventListener("open", () => {
+        const reconnected = hadSseDisconnect;
+        hadSseDisconnect = false;
         sseLive = true;
         state.sseState = "live";
+        if (reconnected) void refresh();
+        else schedulePoll();
       });
       sse.addEventListener("error", () => {
+        hadSseDisconnect = true;
         sseLive = false;
         state.sseState = "polling";
+        schedulePoll();
       });
       sse.addEventListener("resync", () => void refresh());
       sse.addEventListener("job", (m) => {
@@ -207,6 +226,7 @@ export function useJobs() {
           const ev = JSON.parse((m as MessageEvent).data);
           if (ev.type === "deleted") {
             delete state.byId[ev.id];
+            delete state.startedAt[ev.id];
             return void refresh();
           }
           const job: Job = ev.job;

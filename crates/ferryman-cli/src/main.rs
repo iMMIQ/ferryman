@@ -60,14 +60,16 @@ struct Cli {
     concurrency: usize,
 }
 
-fn default_cache_dir() -> PathBuf {
+fn default_cache_dir() -> Option<PathBuf> {
     std::env::var_os("XDG_CACHE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".cache"))
         })
-        .join("ferryman")
+        .map(|base| base.join("ferryman"))
 }
 
 #[tokio::main]
@@ -109,7 +111,7 @@ async fn main() -> Result<()> {
         .filter(|k| !k.is_empty());
     let client = build_translation_client(Duration::from_secs(cli.timeout), None)?;
     let cache = (!cli.no_cache)
-        .then(|| Cache::open(Some(cli.cache_dir.unwrap_or_else(default_cache_dir))))
+        .then(|| Cache::open(cli.cache_dir.or_else(default_cache_dir)))
         .flatten();
     let prompt_char_budget = target.prompt_char_budget();
     let engine = Engine::new(client, target, cli.target, cache).with_api_key(api_key);

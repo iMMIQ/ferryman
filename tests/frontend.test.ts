@@ -6,8 +6,11 @@ import {
   bytes,
   fileExtension,
   formatDuration,
+  generateUuid,
+  jobTimingHint,
   outputName,
 } from "../web/src/lib/format";
+import type { Job } from "../web/src/lib/types";
 
 let server: http.Server, origin: string;
 
@@ -76,4 +79,50 @@ test("format helpers compute output names and byte sizes", () => {
   assert.equal(fileExtension("path/to/My.Book.EPUB"), "epub");
   assert.equal(formatDuration(45), "45s");
   assert.equal(formatDuration(125), "2m 5s");
+});
+
+test("generateUuid works with and without crypto.randomUUID", () => {
+  const uuidRe =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  assert.match(generateUuid(), uuidRe);
+
+  const orig = crypto.randomUUID;
+  Object.defineProperty(crypto, "randomUUID", {
+    value: undefined,
+    configurable: true,
+    writable: true,
+  });
+  try {
+    const fallback = generateUuid();
+    assert.match(fallback, uuidRe);
+    assert.notEqual(fallback, generateUuid());
+  } finally {
+    Object.defineProperty(crypto, "randomUUID", {
+      value: orig,
+      configurable: true,
+      writable: true,
+    });
+  }
+});
+
+test("jobTimingHint uses completed segments and excludes queue wait time", () => {
+  const baseJob: Job = {
+    id: "j1",
+    filename: "book.txt",
+    target: "中文",
+    mode: "bilingual",
+    status: "translating",
+    total: 100,
+    completed: 50,
+    translated: 40,
+    failed_segments: 10,
+    error: null,
+    settings: { batch_size: 25, context_segments: 5, cache_enabled: true },
+    result_available: false,
+    created_at: 1000,
+    updated_at: 1610,
+  };
+  // Queued for 600s, started translating at 1600, now is 1610 (10s elapsed, 50/100 completed -> 10s ETA)
+  const hint = jobTimingHint(baseJob, 1610_000, 1600);
+  assert.ok(hint.includes("10s"), `expected ~10s ETA, got ${hint}`);
 });

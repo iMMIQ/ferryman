@@ -351,10 +351,12 @@ impl Document for PdfDoc {
                     let _ = xs.compress();
                     let xid = doc.add_object(xs);
                     doc.objects.remove(&kid);
-                    attach_xobject(&mut doc, orig, "FerOverlay", xid)?;
-                    doc.add_page_contents(
+                    let xname = format!("FerOverlay_{}_{}", pi, xid.0);
+                    attach_xobject(&mut doc, orig, &xname, xid)?;
+                    append_overlay_isolated(
+                        &mut doc,
                         orig,
-                        format!("q 1 0 0 1 {llx:.2} {lly:.2} cm /FerOverlay Do Q\n").into_bytes(),
+                        format!("q 1 0 0 1 {llx:.2} {lly:.2} cm /{xname} Do Q\n").into_bytes(),
                     )?;
                 }
             }
@@ -534,6 +536,32 @@ fn attach_xobject(
     Ok(())
 }
 
+fn append_overlay_isolated(
+    doc: &mut lopdf::Document,
+    page_id: ObjectId,
+    overlay: Vec<u8>,
+) -> Result<()> {
+    let q_push = doc.add_object(Stream::new(Dictionary::new(), b"q\n".to_vec()));
+    let mut tail = b"\nQ\n".to_vec();
+    tail.extend_from_slice(&overlay);
+    let q_overlay = doc.add_object(Stream::new(Dictionary::new(), tail));
+    let existing = doc.get_dictionary(page_id)?.get(b"Contents").ok().cloned();
+    let mut list = vec![Object::Reference(q_push)];
+    match existing {
+        Some(Object::Reference(r)) => match doc.get_object(r) {
+            Ok(Object::Array(arr)) => list.extend(arr.clone()),
+            _ => list.push(Object::Reference(r)),
+        },
+        Some(Object::Array(arr)) => list.extend(arr),
+        _ => {}
+    }
+    list.push(Object::Reference(q_overlay));
+    doc.get_object_mut(page_id)?
+        .as_dict_mut()?
+        .set("Contents", Object::Array(list));
+    Ok(())
+}
+
 fn split_page_translation<'a>(text: &'a str, weights: &[usize]) -> Vec<&'a str> {
     let total: usize = weights.iter().sum();
     let (mut cum, mut start, mut out) = (0, 0, Vec::with_capacity(weights.len()));
@@ -686,5 +714,122 @@ mod tests {
             extracted.contains("第一页") && extracted.contains("第三页"),
             "{extracted:?}"
         );
+    }
+
+    #[test]
+    fn shared_resources_and_ctm_pages_keep_distinct_overlays_in_replace_mode() {
+        use lopdf::{
+            content::{Content, Operation},
+            dictionary,
+        };
+        let mut doc = lopdf::Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica"
+        });
+        let shared_res = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font }
+        });
+        let mut kids = Vec::new();
+        for lines in [
+            vec![
+                (50, 700, "First page long header line here"),
+                (50, 660, "End."),
+            ],
+            vec![(50, 700, "Second page text.")],
+        ] {
+            let mut ops = vec![
+                // Mutate page CTM without q/Q wrapper to verify overlay isolation
+                Operation::new(
+                    "cm",
+                    vec![1.into(), 0.into(), 0.into(), 1.into(), 10.into(), 10.into()],
+                ),
+            ];
+            for (x, y, text) in lines {
+                ops.extend([
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                    Operation::new("Td", vec![x.into(), y.into()]),
+                    Operation::new("Tj", vec![Object::string_literal(text)]),
+                    Operation::new("ET", vec![]),
+                ]);
+            }
+            let contents = Content { operations: ops }.encode().unwrap();
+            let stream = doc.add_object(Stream::new(dictionary! {}, contents));
+            let page = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+                "Resources" => Object::Reference(shared_res),
+                "Contents" => stream
+            });
+            kids.push(Object::Reference(page));
+        }
+        doc.objects.insert(
+            pages_id,
+            dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 2 }.into(),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog);
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("shared.pdf");
+        doc.save(&src).unwrap();
+        let out = dir.path().join("shared.out.pdf");
+
+        let mut pdf = PdfDoc::open(&src).unwrap();
+        assert_eq!(pdf.segments().len(), 3);
+        pdf.write(
+            &[
+                (0, "第一页独立译文".into()),
+                (1, "结束。".into()),
+                (2, "第二页独立译文".into()),
+            ],
+            &out,
+            OutputMode::Replace,
+        )
+        .unwrap();
+
+        let bytes = fs::read(&out).unwrap();
+        let out_doc = lopdf::Document::load_mem(&bytes).unwrap();
+        let pages: Vec<ObjectId> = out_doc.get_pages().into_values().collect();
+        let p0_content =
+            String::from_utf8_lossy(&out_doc.get_page_content(pages[0]).unwrap()).into_owned();
+        let p1_content =
+            String::from_utf8_lossy(&out_doc.get_page_content(pages[1]).unwrap()).into_owned();
+        assert!(p0_content.contains("q\n") && p0_content.contains("\nQ\n"));
+        assert!(p0_content.contains("/FerOverlay_0_") && p1_content.contains("/FerOverlay_1_"));
+        let extracted = pdf_extract::extract_text_from_mem(&bytes).unwrap();
+        assert!(
+            extracted.contains("第一页独立译文") && extracted.contains("第二页独立译文"),
+            "{extracted:?}"
+        );
+    }
+
+    #[test]
+    fn normalize_cid_widths_bounds_extreme_ranges() {
+        use lopdf::dictionary;
+        let mut doc = lopdf::Document::with_version("1.7");
+        let cid_font = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "CIDFontType2",
+            "CIDSystemInfo" => dictionary! { "Registry" => Object::string_literal("Adobe") },
+            "W" => vec![
+                Object::Integer(0),
+                Object::Integer(2_147_483_647),
+                Object::Integer(500),
+            ]
+        });
+        extract::normalize_cid_widths(&mut doc);
+        let w = doc
+            .get_dictionary(cid_font)
+            .unwrap()
+            .get(b"W")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert!(!w.is_empty());
     }
 }

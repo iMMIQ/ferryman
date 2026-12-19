@@ -316,23 +316,27 @@ pub(super) async fn create_job(
                 let val = String::from_utf8_lossy(&buf).into_owned();
                 match name.as_str() {
                     "model_id" => model_id = Some(val),
-                    "target" if !val.trim().is_empty() && val.len() <= 64 => {
-                        target = val.trim().into()
+                    "target" => {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() || trimmed.len() > 64 {
+                            return Err(AppError::bad("invalid target language"));
+                        }
+                        target = trimmed.into();
                     }
                     "mode" => {
-                        if let Ok(m) = val.parse() {
-                            mode = m;
-                        }
+                        mode = val
+                            .parse()
+                            .map_err(|_| AppError::bad("invalid output mode"))?;
                     }
                     "save_path" if !val.trim().is_empty() => {
                         save_dir = Some(val.trim().to_string())
                     }
-                    "save_storage" => {
-                        save_st = if val == "remote_fs" {
-                            StorageKind::RemoteFs
-                        } else {
-                            StorageKind::Documents
-                        }
+                    "save_storage" if !val.trim().is_empty() => {
+                        save_st = match val.trim() {
+                            "documents" => StorageKind::Documents,
+                            "remote_fs" => StorageKind::RemoteFs,
+                            _ => return Err(AppError::bad("invalid save storage")),
+                        };
                     }
                     "batch_size" => {
                         settings.batch_size = val

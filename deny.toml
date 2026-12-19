@@ -7,7 +7,11 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+    # Transitive unmaintained advisories with no upstream replacement yet.
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is still required by lopdf 0.42 and krilla 0.8 -> rustybuzz 0.20" },
+    { id = "RUSTSEC-2026-0206", reason = "rustybuzz is still required by krilla 0.8" },
+]
 
 [licenses]
 version = 2
@@ -34,6 +38,7 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 
 [sources]

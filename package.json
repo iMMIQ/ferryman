@@ -6,6 +6,7 @@
     "dev": "bun --bun vite --host 0.0.0.0",
     "build": "bun --bun vue-tsc --noEmit && bun --bun vite build",
     "typecheck": "bun --bun vue-tsc --noEmit",
+    "lint": "bun --bun oxlint --deny-warnings web/src scripts tests vite.config.ts playwright.config.ts",
     "test:unit": "bun test tests/frontend.test.ts tests/dependency-age.test.ts tests/docs-check.test.ts",
     "test:smoke": "bun --bun playwright test --project=smoke",
     "format": "bun --bun prettier --write web/src web/index.html vite.config.ts tsconfig.json tests/ui.test.cjs tests/frontend.test.ts tests/web-smoke.test.cjs playwright.config.ts scripts/check-generated-types.mjs scripts/check-dependency-age.mjs scripts/check-docs.mjs tests/dependency-age.test.ts tests/docs-check.test.ts",
@@ -17,20 +18,21 @@
   },
   "devDependencies": {
     "@lazycatcloud/lzc-cli": "2.0.9",
-    "@playwright/test": "1.64.1",
-    "@vitejs/plugin-vue": "6.0.10",
-    "prettier": "3.9.10",
+    "@playwright/test": "1.66.0",
+    "@vitejs/plugin-vue": "6.1.1",
+    "oxlint": "1.97.0",
+    "prettier": "3.10.2",
     "typescript": "6.0.3",
-    "vite": "8.3.5",
-    "vue-tsc": "3.3.14"
+    "vite": "8.4.2",
+    "vue-tsc": "3.4.1"
   },
   "dependencies": {
-    "vue": "3.5.44"
+    "vue": "3.5.47"
   },
   "engines": {
-    "node": ">=26.12.1",
-    "bun": "1.4.4"
+    "node": ">=26.15.1",
+    "bun": "1.5.0"
   },
   "type": "module",
-  "packageManager": "bun@1.4.4"
+  "packageManager": "bun@1.5.0"
 }

@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { nextTick, ref, watch } from "vue";
+import { t } from "../../composables/useI18n";
+import AppIcon from "./AppIcon.vue";
 
 const props = defineProps<{
   open: boolean;
   id: string;
   title: string;
   busy?: boolean;
+  variant?: "dialog" | "drawer";
 }>();
 const emit = defineEmits<{ "update:open": [v: boolean] }>();
 const el = ref<HTMLDialogElement>();
@@ -41,6 +44,10 @@ watch(
 
 const close = () => !props.busy && emit("update:open", false);
 
+function onBackdropClick(e: MouseEvent) {
+  if (e.target === el.value) close();
+}
+
 function onKeydown(e: KeyboardEvent) {
   if (e.key !== "Tab" || !el.value) return;
   const list = [
@@ -64,19 +71,22 @@ function onKeydown(e: KeyboardEvent) {
     :id="id"
     ref="el"
     class="app-dialog"
+    :class="{ 'app-drawer': variant === 'drawer' }"
     :aria-labelledby="`${id}-title`"
     @cancel.prevent="close"
+    @click="onBackdropClick"
     @keydown="onKeydown"
   >
     <header class="dialog-header row between">
       <h2 :id="`${id}-title`">{{ title }}</h2>
       <button
-        class="ghost"
+        type="button"
+        class="ghost icon-btn"
         :disabled="busy"
-        :aria-label="`关闭${title}`"
+        :aria-label="t('dialog.close', { title })"
         @click="close"
       >
-        ×
+        <AppIcon name="close" :size="18" />
       </button>
     </header>
     <div class="dialog-body stack"><slot /></div>

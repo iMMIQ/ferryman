@@ -1,11 +1,11 @@
 //! User storage roots, safe subtree confinement, SHA-256 hashing, and document listing API.
 
 use super::{AppError, AppResult, AppState, Config, UserIdentity};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
+use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::Json;
 use ferryman::format::Format;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -242,7 +242,7 @@ pub(super) async fn create_document_directory(
     match tokio::fs::create_dir(&dest).await {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(AppError::conflict("folder already exists"))
+            return Err(AppError::conflict("folder already exists"));
         }
         Err(e) => return Err(AppError::internal(e)),
     }

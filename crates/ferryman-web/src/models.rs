@@ -3,12 +3,12 @@
 use super::{AppError, AppResult, AppState, UserIdentity};
 #[cfg(feature = "lazycat")]
 use anyhow::bail;
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::Json;
-use ferryman::model_api::{normalize_base_url, ModelTarget, PromptAdapter};
+use ferryman::model_api::{ModelTarget, PromptAdapter, normalize_base_url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
@@ -234,15 +234,13 @@ pub(super) async fn probe(
     let res: Result<ProbeResponse> = async {
         let base_url = normalize_base_url(&r.base_url)?;
         let mut key = r.api_key.clone().unwrap_or_default();
-        if r.api_key.is_none() {
-            if let Some(mid) = &r.id {
-                if let Some(saved) = find_model(&s, &id.owner, mid)
-                    .await?
-                    .filter(|m| m.info.target.base_url == base_url)
-                {
-                    key = saved.api_key;
-                }
-            }
+        if r.api_key.is_none()
+            && let Some(mid) = &r.id
+            && let Some(saved) = find_model(&s, &id.owner, mid)
+                .await?
+                .filter(|m| m.info.target.base_url == base_url)
+        {
+            key = saved.api_key;
         }
         let resp = authorized(s.config.client.get(format!("{base_url}/models")), &key)
             .send()
@@ -512,28 +510,28 @@ async fn discover_models(
             api_key: api_key.into(),
         });
     }
-    use futures::{stream, StreamExt};
+    use futures::{StreamExt, stream};
     let client = &state.config.client;
     let models: Vec<_> = stream::iter(models)
         .map(|mut m| async move {
-            if m.info.available {
-                if let Ok(h) = health_metadata(client, &m.info.target.base_url, &m.api_key).await {
-                    m.info.server_max_active = h
-                        .pointer("/scheduler/max_active")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| u32::try_from(v).ok())
-                        .filter(|&v| v > 0);
-                    if let Some(lim) = m.info.server_max_active {
-                        m.info.target.concurrency = lim as usize;
-                        state.request_limits.for_model(&m.info.target, lim as usize);
-                    }
-                    if let Some(ctx) = h["max_context"]
-                        .as_u64()
-                        .filter(|n| (512..=2_000_000).contains(n))
-                    {
-                        m.info.target.context_length = ctx as u32;
-                        m.info.target.max_output_tokens = (ctx as u32 / 2).min(8192);
-                    }
+            if m.info.available
+                && let Ok(h) = health_metadata(client, &m.info.target.base_url, &m.api_key).await
+            {
+                m.info.server_max_active = h
+                    .pointer("/scheduler/max_active")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0);
+                if let Some(lim) = m.info.server_max_active {
+                    m.info.target.concurrency = lim as usize;
+                    state.request_limits.for_model(&m.info.target, lim as usize);
+                }
+                if let Some(ctx) = h["max_context"]
+                    .as_u64()
+                    .filter(|n| (512..=2_000_000).contains(n))
+                {
+                    m.info.target.context_length = ctx as u32;
+                    m.info.target.max_output_tokens = (ctx as u32 / 2).min(8192);
                 }
             }
             m

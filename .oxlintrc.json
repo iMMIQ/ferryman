@@ -1,0 +1,18 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "unicorn", "oxc"],
+  "categories": {
+    "correctness": "error",
+    "suspicious": "warn"
+  },
+  "overrides": [
+    {
+      "files": ["tests/**/*.cjs"],
+      "rules": {
+        "eslint/no-shadow": "off",
+        "eslint/no-underscore-dangle": "off"
+      }
+    }
+  ],
+  "ignorePatterns": ["dist/**", "target/**", "web/src/lib/generated/**"]
+}

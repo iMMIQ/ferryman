@@ -1,0 +1,18 @@
+name: Feature Request
+description: Propose a new capability, format improvement, or workflow enhancement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or limitation are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the expected behavior and any relevant constraints.
+    validations:
+      required: true

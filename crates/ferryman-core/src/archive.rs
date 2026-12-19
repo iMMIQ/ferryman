@@ -1,6 +1,6 @@
 //! Bounded ZIP archive read/write shared by EPUB and DOCX.
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{Context, Result, anyhow, ensure};
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
@@ -58,13 +58,10 @@ impl ZipDoc {
     pub fn write(&self, path: &Path, mimetype_first: bool) -> Result<()> {
         let file = File::create(path).with_context(|| format!("create {}", path.display()))?;
         let mut zw = ZipWriter::new(file);
-        if mimetype_first {
-            if let Some(m) = self.entries.iter().find(|e| e.name == "mimetype") {
-                let stored =
-                    SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-                zw.start_file("mimetype", stored)?;
-                zw.write_all(&m.data)?;
-            }
+        if mimetype_first && let Some(m) = self.entries.iter().find(|e| e.name == "mimetype") {
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zw.start_file("mimetype", stored)?;
+            zw.write_all(&m.data)?;
         }
         for e in self
             .entries

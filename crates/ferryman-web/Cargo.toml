@@ -2,9 +2,13 @@
 name = "ferryman-web"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Web server, SQLite job queue and model API manager for Ferryman"
+
+[lints]
+workspace = true
 
 [[bin]]
 name = "ferryman-web"

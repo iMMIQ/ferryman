@@ -1,14 +1,14 @@
 //! ferryman — translate documents into bilingual or translated-only output via an OpenAI-compatible API.
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{Result, bail, ensure};
 use clap::Parser;
-use ferryman::batch::{collect_inputs, run_batch_controlled, BatchOpts, BatchProgress};
+use ferryman::batch::{BatchOpts, BatchProgress, collect_inputs, run_batch_controlled};
 use ferryman::cache::Cache;
-use ferryman::engine::{build_translation_client, Engine};
+use ferryman::engine::{Engine, build_translation_client};
 use ferryman::format::{Format, OutputMode};
 use ferryman::model_api::{
-    ModelTarget, PromptAdapter, DEFAULT_BATCH_SIZE, DEFAULT_CONTEXT_SEGMENTS,
-    DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    DEFAULT_BATCH_SIZE, DEFAULT_CONTEXT_SEGMENTS, DEFAULT_REQUEST_TIMEOUT_SECONDS, ModelTarget,
+    PromptAdapter,
 };
 use indicatif::{ProgressBar, ProgressStyle};
 use std::path::PathBuf;

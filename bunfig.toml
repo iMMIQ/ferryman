@@ -1,5 +1,5 @@
 [install]
-registry = "https://mirrors.cloud.tencent.com/npm/"
 # Only resolve releases published at least seven days ago (seconds).
+# Configure a regional npm mirror in ~/.bunfig.toml or via BUN_CONFIG_REGISTRY.
 minimumReleaseAge = 604800
 minimumReleaseAgeExcludes = []

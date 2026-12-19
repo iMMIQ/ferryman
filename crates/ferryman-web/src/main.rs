@@ -1,46 +1,46 @@
 use anyhow::{Context, Result};
-use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::middleware::{self, Next};
-use axum::response::{
-    sse::{Event, KeepAlive, Sse},
-    IntoResponse, Response,
-};
+use axum::extract::{DefaultBodyLimit, State};
+#[cfg(feature = "lazycat")]
+use axum::http::HeaderValue;
+use axum::http::StatusCode;
+use axum::middleware;
+use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use ferryman::engine::build_translation_client;
 use ferryman::format::OutputMode;
 use ferryman::model_api::{
-    ModelTarget, RequestLimits, TranslationSettings, DEFAULT_REQUEST_TIMEOUT_SECONDS,
-    MAX_WEB_BATCH_SIZE, MAX_WEB_CONTEXT_SEGMENTS,
+    DEFAULT_REQUEST_TIMEOUT_SECONDS, MAX_WEB_BATCH_SIZE, MAX_WEB_CONTEXT_SEGMENTS, ModelTarget,
+    RequestLimits, TranslationSettings,
 };
-use futures::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, Mutex, Notify};
+use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tower_http::{services::ServeDir, trace::TraceLayer};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
+mod events;
+mod http;
 mod jobs;
 mod models;
 mod runner;
 mod storage;
 mod store;
 
+pub(crate) use events::JobEventHub;
+pub(crate) use http::{AppError, AppResult, UserIdentity};
 use storage::StorageKind;
 use store::{
-    evict_user_caches, sweep_terminal_jobs, JobStore, DEFAULT_CACHE_MAX_BYTES,
-    DEFAULT_CACHE_TTL_SECONDS,
+    DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_TTL_SECONDS, JobStore, evict_user_caches,
+    sweep_terminal_jobs,
 };
 
 const MAX_DIRECTORY_FILES: usize = 1000;
@@ -53,99 +53,6 @@ const MAX_USER_NONTERMINAL_JOBS: usize = 2000;
 const DEFAULT_JOB_RETENTION_SECONDS: u64 = 7 * 24 * 3600;
 const JOB_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 const JOB_SWEEP_BATCH: usize = 500;
-
-pub(crate) type AppResult = std::result::Result<Response, AppError>;
-
-#[derive(Debug)]
-pub(crate) struct AppError(pub(crate) StatusCode, pub(crate) String);
-impl AppError {
-    pub(crate) fn new(s: StatusCode, m: impl Into<String>) -> Self {
-        Self(s, m.into())
-    }
-    pub(crate) fn bad(m: impl std::fmt::Display) -> Self {
-        Self(StatusCode::BAD_REQUEST, format!("{m:#}"))
-    }
-    pub(crate) fn conflict(m: impl std::fmt::Display) -> Self {
-        Self(StatusCode::CONFLICT, format!("{m:#}"))
-    }
-    pub(crate) fn not_found(m: impl std::fmt::Display) -> Self {
-        Self(StatusCode::NOT_FOUND, format!("{m:#}"))
-    }
-    pub(crate) fn internal(m: impl std::fmt::Display) -> Self {
-        Self(StatusCode::INTERNAL_SERVER_ERROR, m.to_string())
-    }
-}
-impl From<anyhow::Error> for AppError {
-    fn from(e: anyhow::Error) -> Self {
-        Self(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
-    }
-}
-impl IntoResponse for AppError {
-    fn into_response(self) -> Response {
-        (self.0, Json(json!({ "error": self.1 }))).into_response()
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct JobEventHub {
-    tx: broadcast::Sender<(String, String)>,
-    shutdown: CancellationToken,
-}
-impl Default for JobEventHub {
-    fn default() -> Self {
-        Self {
-            tx: broadcast::channel(512).0,
-            shutdown: CancellationToken::new(),
-        }
-    }
-}
-impl JobEventHub {
-    pub(crate) fn close(&self) {
-        self.shutdown.cancel();
-    }
-    pub(crate) fn emit_updated(&self, owner: &str, job: &JobRecord) {
-        let _ = self.tx.send((
-            owner.into(),
-            json!({ "type": "updated", "job": job }).to_string(),
-        ));
-    }
-    pub(crate) fn emit_deleted(&self, owner: &str, id: Uuid) {
-        let _ = self.tx.send((
-            owner.into(),
-            json!({ "type": "deleted", "id": id }).to_string(),
-        ));
-    }
-}
-
-async fn job_events(
-    State(st): State<AppState>,
-    id: UserIdentity,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let args = (
-        st.events.tx.subscribe(),
-        st.events.shutdown.clone(),
-        id.owner,
-    );
-    let stream = stream::unfold(args, |(mut rx, sd, owner)| async move {
-        loop {
-            tokio::select! {
-                biased;
-                _ = sd.cancelled() => return None,
-                r = rx.recv() => match r {
-                    Ok((o, d)) if o == owner => return Some((Ok(Event::default().event("job").data(d)), (rx, sd, owner))),
-                    Ok(_) => continue,
-                    Err(broadcast::error::RecvError::Lagged(_)) => return Some((Ok(Event::default().event("resync").data("{}")), (rx, sd, owner))),
-                    Err(broadcast::error::RecvError::Closed) => return None,
-                }
-            }
-        }
-    });
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(20))
-            .text("keep-alive"),
-    )
-}
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -296,73 +203,11 @@ pub(crate) struct JobRecord {
     updated_at: u64,
 }
 
-pub(crate) struct UserIdentity {
-    uid: String,
-    owner: String,
-}
-
 pub(crate) fn now_epoch_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-
-fn user_identity(
-    h: &HeaderMap,
-    allow_local: bool,
-) -> std::result::Result<UserIdentity, StatusCode> {
-    let hdr = h
-        .get("safe_uid")
-        .or_else(|| h.get("x-hc-user-id"))
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| !v.is_empty());
-    let uid = hdr
-        .map(str::to_owned)
-        .or_else(|| allow_local.then(|| "local-development-user".into()))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    if matches!(uid.as_str(), "." | "..") || uid.contains(['/', '\\', '\0']) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    Ok(UserIdentity {
-        owner: hex::encode(&Sha256::digest(uid.as_bytes())[..16]),
-        uid,
-    })
-}
-
-impl axum::extract::FromRequestParts<AppState> for UserIdentity {
-    type Rejection = AppError;
-    async fn from_request_parts(
-        p: &mut axum::http::request::Parts,
-        s: &AppState,
-    ) -> std::result::Result<Self, Self::Rejection> {
-        user_identity(&p.headers, s.config.allow_local_user)
-            .map_err(|c| AppError::new(c, "missing or invalid user identity"))
-    }
-}
-
-async fn no_cache(req: Request, next: Next) -> Response {
-    let mut r = next.run(req).await;
-    r.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    r
-}
-
-#[cfg(feature = "lazycat")]
-async fn capture_ticket(State(s): State<AppState>, req: Request, next: Next) -> Response {
-    if let (Ok(id), Some(t)) = (
-        user_identity(req.headers(), s.config.allow_local_user),
-        req.headers().get("x-hc-user-ticket"),
-    ) {
-        let mut map = s.delegate_tickets.lock().await;
-        map.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(900));
-        if map.len() < 1024 || map.contains_key(&id.owner) {
-            let mut tok = t.clone();
-            tok.set_sensitive(true);
-            map.insert(id.owner, (tok, std::time::Instant::now()));
-        }
-    }
-    next.run(req).await
 }
 
 #[derive(Serialize, ts_rs::TS)]
@@ -423,10 +268,23 @@ fn env_u64(k: &str, d: u64) -> u64 {
     env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
 }
 
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let json_logs =
+        env::var("FERRYMAN_LOG_FORMAT").is_ok_and(|v| v.trim().eq_ignore_ascii_case("json"));
+    if json_logs {
+        tracing_subscriber::fmt()
+            .json()
+            .with_env_filter(filter)
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    init_tracing();
     let listen = env::var("FERRYMAN_WEB_LISTEN").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let data_dir =
         PathBuf::from(env::var("FERRYMAN_DATA_DIR").unwrap_or_else(|_| "./ferryman-data".into()));
@@ -531,7 +389,7 @@ async fn main() -> Result<()> {
                 .layer(DefaultBodyLimit::disable()),
         )
         .route("/api/jobs/active", get(jobs::list_active_jobs))
-        .route("/api/jobs/events", get(job_events))
+        .route("/api/jobs/events", get(events::job_events))
         .route("/api/jobs/directory", post(jobs::create_directory_jobs))
         .route("/api/jobs/selection", post(jobs::create_directory_jobs))
         .route(
@@ -552,11 +410,11 @@ async fn main() -> Result<()> {
     let app = app.route("/api/models/discover", post(models::discover));
     let app = app
         .fallback_service(ServeDir::new(web_dir).append_index_html_on_directories(true))
-        .layer(middleware::from_fn(no_cache));
+        .layer(middleware::from_fn(http::response_headers));
     #[cfg(feature = "lazycat")]
     let app = app.layer(middleware::from_fn_with_state(
         state.clone(),
-        capture_ticket,
+        http::capture_ticket,
     ));
     let app = app
         .layer(TraceLayer::new_for_http())
@@ -657,8 +515,8 @@ mod tests {
     #[test]
     fn identity_paths_and_cipher_roundtrip() {
         assert!(
-            user_identity(&HeaderMap::new(), false).is_err()
-                && user_identity(&HeaderMap::new(), true).is_ok()
+            http::user_identity(&axum::http::HeaderMap::new(), false).is_err()
+                && http::user_identity(&axum::http::HeaderMap::new(), true).is_ok()
         );
         assert!(storage::normalize_relative_path("../etc").is_err());
         assert_eq!(
@@ -673,9 +531,11 @@ mod tests {
                 && c.decrypt(&enc).unwrap() == "sk-123"
         );
         assert_eq!(c.decrypt("legacy-plain").unwrap(), "legacy-plain");
-        assert!(store::SecretCipher::from_passphrase("wrong")
-            .decrypt(&enc)
-            .is_err());
+        assert!(
+            store::SecretCipher::from_passphrase("wrong")
+                .decrypt(&enc)
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -688,15 +548,31 @@ mod tests {
         st.store.insert_batch(vec![e1, e2], 10, None).await.unwrap();
         let p1 = st
             .store
-            .list_page("alice".into(), None, None, 1)
+            .list_page("alice".into(), None, None, None, 1)
             .await
             .unwrap();
         let p2 = st
             .store
-            .list_page("alice".into(), None, p1.next_cursor, 1)
+            .list_page("alice".into(), None, None, p1.next_cursor, 1)
             .await
             .unwrap();
         assert_eq!((p1.total, p1.jobs[0].id, p2.jobs[0].id), (2, id2, id1));
+        assert_eq!(
+            (p1.counts.all, p1.counts.queued, p1.counts.failed),
+            (2, 1, 1)
+        );
+        let pq = st
+            .store
+            .list_page("alice".into(), None, Some("a.txt".into()), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(pq.total, 2);
+        let pnone = st
+            .store
+            .list_page("alice".into(), None, Some("missing".into()), None, 10)
+            .await
+            .unwrap();
+        assert_eq!((pnone.total, pnone.counts.all), (0, 0));
         let cl = st
             .store
             .claim_next(Default::default())
@@ -779,9 +655,11 @@ mod tests {
             uid: "alice".into(),
             owner: "alice".into(),
         };
-        assert!(jobs::retry_job(State(st.clone()), u(), Path(id))
-            .await
-            .is_ok());
+        assert!(
+            jobs::retry_job(State(st.clone()), u(), Path(id))
+                .await
+                .is_ok()
+        );
         std::fs::write(&saved, "user-edit").unwrap();
         assert!(
             runner::save_job_result(&st.store.get("alice".into(), id).await.unwrap().unwrap())
@@ -819,8 +697,10 @@ mod tests {
         models::save(State(st.clone()), u(), Json(req("https://b.test/v1", None)))
             .await
             .unwrap();
-        assert!(st.store.models("alice".into()).await.unwrap()[0]
-            .api_key
-            .is_empty());
+        assert!(
+            st.store.models("alice".into()).await.unwrap()[0]
+                .api_key
+                .is_empty()
+        );
     }
 }

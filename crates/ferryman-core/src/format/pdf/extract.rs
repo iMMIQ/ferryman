@@ -346,10 +346,10 @@ fn can_continue(
 }
 
 pub(super) fn join_lines(a: &str, b: &str) -> String {
-    if let Some(h) = a.strip_suffix('-') {
-        if b.chars().next().is_some_and(char::is_lowercase) {
-            return format!("{h}{b}");
-        }
+    if let Some(h) = a.strip_suffix('-')
+        && b.chars().next().is_some_and(char::is_lowercase)
+    {
+        return format!("{h}{b}");
     }
     format!("{a} {b}")
 }

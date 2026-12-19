@@ -5,7 +5,7 @@ use crate::format::SegmentId;
 use crate::model_api::ModelTarget;
 use crate::translate::{self, ChatClient};
 use anyhow::Result;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -108,10 +108,10 @@ impl Engine {
     }
 
     async fn cached(&self, key: &str) -> Option<String> {
-        if let Some(cp) = &self.checkpoint {
-            if let Some(v) = cp.get(key).await {
-                return Some(v);
-            }
+        if let Some(cp) = &self.checkpoint
+            && let Some(v) = cp.get(key).await
+        {
+            return Some(v);
         }
         let v = self.cache.as_ref()?.get(key).await?;
         if let Some(cp) = &self.checkpoint {

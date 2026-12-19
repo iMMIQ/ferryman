@@ -4,16 +4,88 @@ import type { ModelsStore } from "../composables/useModels";
 import type { ModelInfo } from "../lib/generated/ModelInfo";
 import type { PromptAdapter } from "../lib/generated/PromptAdapter";
 import { errorText } from "../lib/format";
+import { t } from "../composables/useI18n";
+import { useToast } from "../composables/useToast";
 import AppDialog from "./ui/AppDialog.vue";
+import AppIcon from "./ui/AppIcon.vue";
 
 const props = defineProps<{ store: ModelsStore }>();
-const open = ref(false);
+const toast = useToast();
+
 const editing = ref(false);
 const busy = ref(false);
+const probing = ref(false);
 const error = ref("");
+const probeMessage = ref("");
 const aliases = ref<string[]>([]);
 const form = ref<HTMLFormElement>();
-let editTrigger: HTMLElement | null = null;
+
+interface ProviderPreset {
+  label: string;
+  name: string;
+  base_url: string;
+  adapter: PromptAdapter;
+  context_length: number;
+  max_output_tokens: number;
+  concurrency: number;
+}
+
+const presets: ProviderPreset[] = [
+  {
+    label: "OpenAI",
+    name: "OpenAI GPT-4o-mini",
+    base_url: "https://api.openai.com/v1",
+    adapter: "generic",
+    context_length: 128000,
+    max_output_tokens: 4096,
+    concurrency: 4,
+  },
+  {
+    label: "DeepSeek",
+    name: "DeepSeek Chat",
+    base_url: "https://api.deepseek.com/v1",
+    adapter: "generic",
+    context_length: 64000,
+    max_output_tokens: 4096,
+    concurrency: 4,
+  },
+  {
+    label: "OpenRouter",
+    name: "OpenRouter",
+    base_url: "https://openrouter.ai/api/v1",
+    adapter: "generic",
+    context_length: 64000,
+    max_output_tokens: 4096,
+    concurrency: 4,
+  },
+  {
+    label: "SiliconFlow",
+    name: "SiliconFlow",
+    base_url: "https://api.siliconflow.cn/v1",
+    adapter: "generic",
+    context_length: 32768,
+    max_output_tokens: 4096,
+    concurrency: 4,
+  },
+  {
+    label: "Ollama",
+    name: "Ollama Local",
+    base_url: "http://127.0.0.1:11434/v1",
+    adapter: "generic",
+    context_length: 8192,
+    max_output_tokens: 2048,
+    concurrency: 2,
+  },
+  {
+    label: "Index-Translate",
+    name: "Index-Translate",
+    base_url: "http://127.0.0.1:8088/v1",
+    adapter: "index_translate",
+    context_length: 2048,
+    max_output_tokens: 768,
+    concurrency: 8,
+  },
+];
 
 const emptyDraft = () => ({
   id: null as string | null,
@@ -28,31 +100,51 @@ const emptyDraft = () => ({
 });
 const draft = reactive(emptyDraft());
 
+function applyPreset(p: ProviderPreset) {
+  if (!draft.name) draft.name = p.name;
+  draft.base_url = p.base_url;
+  draft.adapter = p.adapter;
+  draft.context_length = p.context_length;
+  draft.max_output_tokens = p.max_output_tokens;
+  draft.concurrency = p.concurrency;
+  aliases.value = [];
+  probeMessage.value = "";
+}
+
 const modelRows = (m: ModelInfo): [string, string | number][] => [
-  ["来源", m.source === "custom" ? "自定义 API" : "自动发现"],
-  ["模型 ID", m.target.model_id],
-  ["API 地址", m.target.base_url],
   [
-    "提示词",
-    m.target.adapter === "index_translate" ? "Index-Translate" : "通用翻译",
+    t("models.fieldSource"),
+    m.source === "custom"
+      ? t("models.sourceCustom")
+      : t("models.sourceDiscovered"),
   ],
-  ["上下文预算", `${m.target.context_length} tokens`],
-  ["输出预算", `${m.target.max_output_tokens} tokens`],
+  [t("models.fieldModelId"), m.target.model_id],
+  [t("models.fieldBaseUrl"), m.target.base_url],
   [
-    m.source === "discovered" ? "服务端并发上限" : "自定义并发上限",
+    t("models.fieldAdapter"),
+    m.target.adapter === "index_translate"
+      ? t("models.adapterIndex")
+      : t("models.adapterGeneric"),
+  ],
+  [t("models.fieldContext"), `${m.target.context_length} tokens`],
+  [t("models.fieldOutput"), `${m.target.max_output_tokens} tokens`],
+  [
     m.source === "discovered"
-      ? (m.server_max_active ?? "未知")
+      ? t("models.fieldServerConcurrency")
+      : t("models.fieldCustomConcurrency"),
+    m.source === "discovered"
+      ? (m.server_max_active ?? t("models.unknown"))
       : m.target.concurrency,
   ],
   ...(m.devices.length
-    ? ([["设备", m.devices.join("、")]] as [string, string][])
+    ? ([[t("models.fieldDevices"), m.devices.join("、")]] as [string, string][])
     : []),
 ];
 
 async function edit(model?: ModelInfo) {
-  editTrigger = document.activeElement as HTMLElement;
   Object.assign(draft, model ? { ...model.target, api_key: "" } : emptyDraft());
   aliases.value = [];
+  probeMessage.value = "";
   error.value = "";
   editing.value = true;
   await nextTick();
@@ -60,14 +152,13 @@ async function edit(model?: ModelInfo) {
     ?.querySelector<HTMLInputElement>('input[name="api_name"]')
     ?.focus();
 }
-async function finishEdit() {
+
+function finishEdit() {
   editing.value = false;
-  await nextTick();
-  (editTrigger?.isConnected
-    ? editTrigger
-    : document.getElementById("add-custom-model")
-  )?.focus();
+  error.value = "";
+  probeMessage.value = "";
 }
+
 async function runBusy(fn: () => Promise<void>) {
   busy.value = true;
   error.value = "";
@@ -79,215 +170,430 @@ async function runBusy(fn: () => Promise<void>) {
     busy.value = false;
   }
 }
+
+async function onDiscover() {
+  await props.store.discover();
+  if (!props.store.state.error) {
+    toast.info(t("models.toastDiscovered"));
+  }
+}
+
 const readModels = () =>
   runBusy(async () => {
-    const res = await props.store.probe({
-      base_url: draft.base_url,
-      api_key: draft.api_key || null,
-      id: draft.id,
-    });
-    aliases.value = res.models;
-    if (!draft.model_id && aliases.value.length)
-      draft.model_id = aliases.value[0]!;
-    if (res.context_length) {
-      draft.context_length = res.context_length;
-      draft.max_output_tokens = Math.min(
-        8192,
-        Math.floor(res.context_length / 2),
-      );
+    probing.value = true;
+    probeMessage.value = "";
+    try {
+      const res = await props.store.probe({
+        base_url: draft.base_url,
+        api_key: draft.api_key || null,
+        id: draft.id,
+      });
+      aliases.value = res.models;
+      if (!draft.model_id && aliases.value.length) {
+        draft.model_id = aliases.value[0]!;
+      }
+      if (res.context_length) {
+        draft.context_length = res.context_length;
+        draft.max_output_tokens = Math.min(
+          8192,
+          Math.floor(res.context_length / 2),
+        );
+      }
+      probeMessage.value = aliases.value.length
+        ? t("models.probeSuccess", { count: aliases.value.length })
+        : t("models.probeEmpty");
+    } finally {
+      probing.value = false;
     }
   });
+
 const save = () =>
   runBusy(async () => {
     await props.store.save({ ...draft, api_key: draft.api_key || null });
     busy.value = false;
-    await finishEdit();
+    finishEdit();
+    toast.success(t("models.toastSaved"));
   });
-const remove = (id: string) => runBusy(() => props.store.remove(id));
+
+const remove = (id: string) =>
+  runBusy(async () => {
+    await props.store.remove(id);
+    toast.info(t("models.toastRemoved"));
+  });
+
 const revealInvalid = (e: Event) => {
   const d = (e.target as HTMLElement).closest("details");
   if (d) d.open = true;
 };
-
-defineExpose({ manage: () => (open.value = true) });
 </script>
 <template>
-  <AppDialog
-    id="model-dialog"
-    v-model:open="open"
-    title="模型与 API"
-    :busy="busy"
+  <section
+    id="models-workspace"
+    class="models-section stack"
+    :aria-label="t('models.title')"
   >
-    <div class="row wrap">
-      <button
-        v-if="store.discoveryEnabled.value"
-        id="discover-models"
-        :disabled="store.state.pending || busy"
-        @click="store.discover"
-      >
-        {{ store.state.pending ? "正在发现…" : "刷新自动发现" }}
-      </button>
-      <button id="add-custom-model" :disabled="busy" @click="edit()">
-        添加自定义 API
-      </button>
+    <div class="models-toolbar">
+      <span class="muted tabular">{{
+        store.loaded.value
+          ? t("status.modelsReady", {
+              count: store.models.value.filter((m) => m.available).length,
+            })
+          : t("status.connecting")
+      }}</span>
+      <div class="row wrap">
+        <button
+          v-if="store.discoveryEnabled.value"
+          id="discover-models"
+          type="button"
+          :disabled="store.state.pending || busy"
+          @click="onDiscover"
+        >
+          <AppIcon
+            name="refresh"
+            :size="16"
+            :class="{ spin: store.state.pending }"
+          />
+          {{
+            store.state.pending ? t("models.discovering") : t("models.discover")
+          }}
+        </button>
+        <button
+          id="add-custom-model"
+          type="button"
+          class="primary"
+          :disabled="busy"
+          @click="edit()"
+        >
+          <AppIcon name="plus" :size="16" />
+          {{ t("models.addCustom") }}
+        </button>
+      </div>
     </div>
+
     <div
       v-if="store.state.error || store.error.value"
       class="notice error"
       role="alert"
     >
+      <AppIcon name="alert" :size="16" />
       <span>{{ store.state.error || store.error.value }}</span>
     </div>
-    <p v-if="store.state.partial" class="muted" role="status">
-      发现结果不完整，已保留之前的模型记录。
-    </p>
+    <div v-if="store.state.partial" class="notice warn" role="status">
+      <AppIcon name="info" :size="16" />
+      <span>{{ t("models.partialNotice") }}</span>
+    </div>
     <ul v-if="store.state.warnings.length" class="muted">
       <li v-for="w in store.state.warnings" :key="w">{{ w }}</li>
     </ul>
+
     <TransitionGroup
+      v-if="store.models.value.length"
       tag="ul"
       name="list"
-      class="api-model-list"
-      aria-label="可选模型"
+      class="models-grid"
+      :aria-label="t('models.listLabel')"
       @before-leave="(el) => el.setAttribute('inert', '')"
     >
-      <li v-for="m in store.models.value" :key="m.target.id">
-        <div class="row between wrap">
-          <strong>{{ m.target.name }}</strong>
+      <li v-for="m in store.models.value" :key="m.target.id" class="model-card">
+        <div class="model-card-header">
+          <div class="model-card-title">
+            <strong>{{ m.target.name }}</strong>
+            <span class="mono muted">{{ m.target.model_id }}</span>
+          </div>
           <span
             class="model-connection-state"
             :class="{ unavailable: !m.available }"
-            >{{ m.available ? "可用" : "不可用" }}</span
+            >{{
+              m.available ? t("models.available") : t("models.unavailable")
+            }}</span
           >
         </div>
+
+        <div class="model-tags">
+          <span class="spec-pill" :class="`source-${m.source}`">
+            {{
+              m.source === "custom"
+                ? t("models.sourceCustom")
+                : t("models.sourceDiscovered")
+            }}
+          </span>
+          <span class="spec-pill">
+            {{
+              m.target.adapter === "index_translate"
+                ? t("models.adapterIndex")
+                : t("models.adapterGeneric")
+            }}
+          </span>
+          <span class="spec-pill">
+            ctx
+            {{
+              Math.round(m.target.context_length / 1024) >= 1
+                ? `${Math.round(m.target.context_length / 1024)}K`
+                : m.target.context_length
+            }}
+          </span>
+          <span
+            v-if="
+              m.source === 'discovered'
+                ? m.server_max_active != null
+                : m.target.concurrency > 0
+            "
+            class="spec-pill"
+          >
+            ×{{
+              m.source === "discovered"
+                ? m.server_max_active
+                : m.target.concurrency
+            }}
+          </span>
+          <span v-for="dev in m.devices" :key="dev" class="spec-pill">
+            {{ dev }}
+          </span>
+        </div>
+
         <details class="model-details muted">
-          <summary>连接详情</summary>
+          <summary>
+            <AppIcon name="chevron-down" :size="14" class="settings-chevron" />
+            <span>{{ t("models.details") }}</span>
+          </summary>
           <dl class="detail-fields">
-            <template v-for="[k, v] in modelRows(m)" :key="k"
-              ><dt>{{ k }}</dt>
-              <dd>{{ v }}</dd></template
-            >
+            <template v-for="[k, v] in modelRows(m)" :key="k">
+              <dt>{{ k }}</dt>
+              <dd
+                :class="{
+                  mono:
+                    k === t('models.fieldBaseUrl') ||
+                    k === t('models.fieldModelId'),
+                }"
+              >
+                {{ v }}
+              </dd>
+            </template>
           </dl>
         </details>
-        <div v-if="m.source === 'custom'" class="row wrap">
+
+        <div v-if="m.source === 'custom'" class="model-card-actions">
           <button
+            type="button"
+            class="btn-sm"
             :disabled="busy"
-            :aria-label="`编辑 ${m.target.name}`"
+            :aria-label="t('models.editAria', { name: m.target.name })"
             @click="edit(m)"
           >
-            编辑
+            <AppIcon name="edit" :size="14" />
+            {{ t("models.edit") }}
           </button>
           <button
+            type="button"
+            class="danger btn-sm"
             :disabled="busy"
-            :aria-label="`移除 ${m.target.name}`"
+            :aria-label="t('models.removeAria', { name: m.target.name })"
             @click="remove(m.target.id)"
           >
-            移除
+            <AppIcon name="trash" :size="14" />
+            {{ t("models.remove") }}
           </button>
         </div>
       </li>
     </TransitionGroup>
-    <p v-if="!store.models.value.length" class="muted">暂无模型</p>
-    <Transition
-      name="panel"
-      @before-leave="(el) => el.setAttribute('inert', '')"
+
+    <div v-else-if="store.loaded.value" class="empty-state card">
+      <div class="empty-icon"><AppIcon name="model" :size="24" /></div>
+      <strong>{{ t("models.emptyTitle") }}</strong>
+      <p class="muted">{{ t("models.emptyDesc") }}</p>
+      <button type="button" class="primary" @click="edit()">
+        <AppIcon name="plus" :size="16" />
+        {{ t("models.addCustom") }}
+      </button>
+    </div>
+
+    <AppDialog
+      id="model-dialog"
+      :open="editing"
+      variant="drawer"
+      :title="draft.id ? t('models.formEditTitle') : t('models.formAddTitle')"
+      :busy="busy"
+      @update:open="(v) => !v && finishEdit()"
     >
       <form
-        v-if="editing"
         id="custom-api-form"
         ref="form"
-        class="api-model-form"
+        class="api-model-form stack"
         @submit.prevent="save"
         @invalid.capture="revealInvalid"
       >
-        <fieldset :disabled="busy">
-          <legend>{{ draft.id ? "编辑 API" : "添加自定义 API" }}</legend>
-          <label
-            >名称<input
+        <div v-if="!draft.id" class="stack-sm">
+          <span class="field-label">{{ t("models.presetsLabel") }}</span>
+          <div class="provider-presets">
+            <button
+              v-for="p in presets"
+              :key="p.label"
+              type="button"
+              class="chip-btn"
+              :disabled="busy"
+              @click="applyPreset(p)"
+            >
+              {{ p.label }}
+            </button>
+          </div>
+        </div>
+
+        <fieldset class="stack" :disabled="busy">
+          <label>
+            {{ t("models.name") }}
+            <input
               v-model="draft.name"
               name="api_name"
               required
               maxlength="512"
-              placeholder="我的翻译模型"
-          /></label>
-          <label
-            >API 地址<input
+              :placeholder="t('models.namePlaceholder')"
+            />
+          </label>
+          <label>
+            {{ t("models.baseUrl") }}
+            <input
               v-model="draft.base_url"
               name="api_base_url"
               type="url"
               required
-              placeholder="https://example.com/v1"
-          /></label>
-          <label
-            >API Key<input
+              :placeholder="t('models.baseUrlPlaceholder')"
+            />
+          </label>
+          <label>
+            {{ t("models.apiKey") }}
+            <input
               v-model="draft.api_key"
               name="api_key"
               type="password"
               autocomplete="new-password"
               :placeholder="
-                draft.id ? '留空保留已保存的 Key' : '本地服务可留空'
+                draft.id ? t('models.apiKeyKeep') : t('models.apiKeyLocal')
               "
-          /></label>
-          <button id="read-api-models" type="button" @click="readModels">
-            读取模型列表
-          </button>
-          <label
-            >模型 ID<input
+            />
+          </label>
+          <div class="stack-sm">
+            <div>
+              <button
+                id="read-api-models"
+                type="button"
+                :disabled="busy || !draft.base_url"
+                @click="readModels"
+              >
+                <AppIcon
+                  name="sparkles"
+                  :size="15"
+                  :class="{ spin: probing }"
+                />
+                {{ probing ? t("models.probing") : t("models.probe") }}
+              </button>
+            </div>
+            <div v-if="probeMessage" class="notice info" role="status">
+              <AppIcon name="check" :size="15" />
+              <span>{{ probeMessage }}</span>
+            </div>
+            <div v-if="aliases.length" class="probe-chips">
+              <button
+                v-for="a in aliases.slice(0, 24)"
+                :key="a"
+                type="button"
+                class="chip-btn mono"
+                :aria-pressed="draft.model_id === a"
+                @click="draft.model_id = a"
+              >
+                {{ a }}
+              </button>
+            </div>
+          </div>
+
+          <label>
+            {{ t("models.modelId") }}
+            <input
               v-model="draft.model_id"
               name="api_model_id"
               list="api-model-aliases"
               required
               maxlength="512"
-          /></label>
+            />
+          </label>
           <datalist id="api-model-aliases">
             <option v-for="a in aliases" :key="a" :value="a" />
           </datalist>
+
           <details class="settings">
-            <summary>模型参数</summary>
-            <label
-              >翻译提示词<select v-model="draft.adapter" name="api_adapter">
-                <option value="generic">通用聊天模型</option>
+            <summary>
+              <AppIcon name="sliders" :size="15" />
+              <span>{{ t("models.modelParams") }}</span>
+              <AppIcon
+                name="chevron-down"
+                :size="15"
+                class="settings-chevron"
+                style="margin-left: auto"
+              />
+            </summary>
+            <label>
+              {{ t("models.promptAdapter") }}
+              <select v-model="draft.adapter" name="api_adapter">
+                <option value="generic">
+                  {{ t("models.adapterGenericOpt") }}
+                </option>
                 <option value="index_translate">Index-Translate</option>
-              </select></label
-            >
+              </select>
+            </label>
             <div class="grid2">
-              <label
-                >上下文上限<input
+              <label>
+                {{ t("models.contextLimit") }}
+                <input
                   v-model.number="draft.context_length"
                   name="api_context"
                   type="number"
                   min="512"
                   max="2000000"
                   required
-              /></label>
-              <label
-                >译文输出上限<input
+                />
+              </label>
+              <label>
+                {{ t("models.outputLimit") }}
+                <input
                   v-model.number="draft.max_output_tokens"
                   name="api_output"
                   type="number"
                   min="1"
                   :max="Math.floor(draft.context_length / 2)"
                   required
-              /></label>
-              <label
-                >请求并发上限<input
+                />
+              </label>
+              <label>
+                {{ t("models.concurrencyLimit") }}
+                <input
                   v-model.number="draft.concurrency"
                   name="api_concurrency"
                   type="number"
                   min="1"
                   required
-              /></label>
+                />
+              </label>
             </div>
           </details>
-          <div class="row wrap">
-            <button type="submit" class="primary">保存 API</button
-            ><button type="button" @click="finishEdit">取消编辑</button>
-          </div>
         </fieldset>
+
+        <div v-if="error" class="notice error" role="alert">
+          <AppIcon name="alert" :size="16" />
+          <span>{{ error }}</span>
+        </div>
       </form>
-    </Transition>
-    <div v-if="error" class="notice error" role="alert">
-      <span>{{ error }}</span>
-    </div>
-  </AppDialog>
+      <template #footer>
+        <button type="button" :disabled="busy" @click="finishEdit">
+          {{ t("models.cancelEdit") }}
+        </button>
+        <button
+          type="submit"
+          form="custom-api-form"
+          class="primary"
+          :disabled="busy"
+        >
+          {{ t("models.save") }}
+        </button>
+      </template>
+    </AppDialog>
+  </section>
 </template>

@@ -23,6 +23,16 @@ export function registryPath(name) {
   return `${name.slice(0, 2)}/${name.slice(2, 4)}/${name}`;
 }
 
+const CARGO_INDEX_BASE = (
+  process.env.CARGO_INDEX_URL || "https://index.crates.io"
+).replace(/\/+$/, "");
+const CARGO_API_BASE = (
+  process.env.CARGO_API_URL || "https://crates.io/api/v1/crates"
+).replace(/\/+$/, "");
+const NPM_REGISTRY_BASE = (
+  process.env.NPM_REGISTRY_URL || "https://registry.npmjs.org"
+).replace(/\/+$/, "");
+
 async function fetchText(url) {
   // curl preserves standard proxy/NO_PROXY settings and bounds the entire body
   // download, including retries, rather than just waiting for response headers.
@@ -34,6 +44,8 @@ async function fetchText(url) {
       "--silent",
       "--show-error",
       "--compressed",
+      "--user-agent",
+      "ferryman-dependency-audit",
       "--max-time",
       "60",
       "--retry",
@@ -95,7 +107,7 @@ export async function checkLocks(now = Date.now()) {
         try {
           if (ecosystem === "cargo") {
             const lines = await fetchText(
-              `https://rsproxy.cn/index/${registryPath(name)}`,
+              `${CARGO_INDEX_BASE}/${registryPath(name)}`,
             );
             const releases = new Map(
               lines
@@ -117,7 +129,7 @@ export async function checkLocks(now = Date.now()) {
               let publishedAt = entry.pubtime;
               if (!publishedAt) {
                 dates ??= JSON.parse(
-                  await fetchText(`https://rsproxy.cn/api/v1/crates/${name}`),
+                  await fetchText(`${CARGO_API_BASE}/${name}`),
                 );
                 publishedAt = dates.versions.find(
                   (release) => release.num === version,
@@ -128,7 +140,7 @@ export async function checkLocks(now = Date.now()) {
           } else {
             const releases = JSON.parse(
               await fetchText(
-                `https://mirrors.cloud.tencent.com/npm/${name.replace("/", "%2f")}`,
+                `${NPM_REGISTRY_BASE}/${name.replace("/", "%2f")}`,
               ),
             );
             for (const [version, integrity] of versions) {
@@ -153,7 +165,7 @@ export async function checkLocks(now = Date.now()) {
       }
     }),
   );
-  if (failures.length) throw new Error(failures.sort().join("\n"));
+  if (failures.length) throw new Error(failures.toSorted().join("\n"));
   console.log(
     `Verified ${count} locked dependencies: published on or before ${new Date(cutoff).toISOString()}, checksums match registries.`,
   );

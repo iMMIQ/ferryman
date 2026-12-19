@@ -1,6 +1,6 @@
 //! OpenAI-compatible model targets, translation settings, and shared concurrency limits.
 
-use anyhow::{bail, Result};
+use crate::error::CoreError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -43,12 +43,16 @@ impl Default for TranslationSettings {
 }
 
 impl TranslationSettings {
-    pub fn validate_for_web(self) -> Result<Self> {
+    pub fn validate_for_web(self) -> Result<Self, CoreError> {
         if !(1..=MAX_WEB_BATCH_SIZE).contains(&self.batch_size) {
-            bail!("batch size must be between 1 and {MAX_WEB_BATCH_SIZE}");
+            return Err(CoreError::InvalidSettings(format!(
+                "batch size must be between 1 and {MAX_WEB_BATCH_SIZE}"
+            )));
         }
         if self.context_segments > MAX_WEB_CONTEXT_SEGMENTS {
-            bail!("context segments must be between 0 and {MAX_WEB_CONTEXT_SEGMENTS}");
+            return Err(CoreError::InvalidSettings(format!(
+                "context segments must be between 0 and {MAX_WEB_CONTEXT_SEGMENTS}"
+            )));
         }
         Ok(self)
     }
@@ -93,24 +97,28 @@ impl ModelTarget {
         }
     }
 
-    pub fn validate(&mut self) -> Result<()> {
+    pub fn validate(&mut self) -> Result<(), CoreError> {
         self.base_url = normalize_base_url(&self.base_url)?;
         self.model_id = self.model_id.trim().to_string();
         self.name = self.name.trim().to_string();
         if self.model_id.is_empty() || self.model_id.len() > 512 {
-            bail!("请填写有效的模型 ID");
+            return Err(CoreError::InvalidModelConfig("请填写有效的模型 ID".into()));
         }
         if self.name.is_empty() || self.name.len() > 512 {
-            bail!("请填写模型名称");
+            return Err(CoreError::InvalidModelConfig("请填写模型名称".into()));
         }
         if !(512..=2_000_000).contains(&self.context_length)
             || self.max_output_tokens == 0
             || self.max_output_tokens > self.context_length / 2
         {
-            bail!("上下文至少为 512 tokens，输出上限须大于 0 且不超过上下文的一半");
+            return Err(CoreError::InvalidModelConfig(
+                "上下文至少为 512 tokens，输出上限须大于 0 且不超过上下文的一半".into(),
+            ));
         }
         if self.concurrency > Semaphore::MAX_PERMITS {
-            bail!("并发上限超出运行时支持范围");
+            return Err(CoreError::InvalidModelConfig(
+                "并发上限超出运行时支持范围".into(),
+            ));
         }
         Ok(())
     }
@@ -141,10 +149,10 @@ impl RequestLimits {
         assert!(limit > 0 && limit <= Semaphore::MAX_PERMITS);
         let mut models = self.models.lock().expect("request limit registry");
         let key = (target.base_url.clone(), target.model_id.clone());
-        if let Some((cur, sem)) = models.get(&key) {
-            if *cur == limit {
-                return sem.clone();
-            }
+        if let Some((cur, sem)) = models.get(&key)
+            && *cur == limit
+        {
+            return sem.clone();
         }
         let sem = Arc::new(Semaphore::new(limit));
         models.insert(key, (limit, sem.clone()));
@@ -160,8 +168,9 @@ pub async fn acquire_limit(limit: &Arc<Semaphore>) -> OwnedSemaphorePermit {
         .expect("request limit semaphore stays open")
 }
 
-pub fn normalize_base_url(value: &str) -> Result<String> {
-    let mut url = reqwest::Url::parse(value.trim())?;
+pub fn normalize_base_url(value: &str) -> Result<String, CoreError> {
+    let mut url =
+        reqwest::Url::parse(value.trim()).map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
         || !url.username().is_empty()
@@ -169,7 +178,9 @@ pub fn normalize_base_url(value: &str) -> Result<String> {
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        bail!("API 地址须为 HTTP(S) URL，不能包含账号、密码、查询参数或片段");
+        return Err(CoreError::InvalidUrl(
+            "API 地址须为 HTTP(S) URL，不能包含账号、密码、查询参数或片段".into(),
+        ));
     }
     let path = url
         .path()
@@ -208,8 +219,10 @@ mod tests {
         assert!(normalize_base_url("https://user:pass@example.com").is_err());
         let s: TranslationSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(s, TranslationSettings::default());
-        assert!(TranslationSettings { batch_size: 0, ..s }
-            .validate_for_web()
-            .is_err());
+        assert!(
+            TranslationSettings { batch_size: 0, ..s }
+                .validate_for_web()
+                .is_err()
+        );
     }
 }

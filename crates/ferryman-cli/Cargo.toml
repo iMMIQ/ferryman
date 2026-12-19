@@ -2,9 +2,13 @@
 name = "ferryman-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Command-line interface for Ferryman multi-format translation"
+
+[lints]
+workspace = true
 
 [[bin]]
 name = "ferryman"

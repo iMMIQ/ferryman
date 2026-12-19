@@ -100,7 +100,7 @@ export function extractRuntimeEnvVars(src) {
   )) {
     if (!NON_RUNTIME_ENV_VARS.has(m[1])) vars.add(m[1]);
   }
-  return [...vars].sort();
+  return [...vars].toSorted();
 }
 
 export function findLegacyReferences(md) {
@@ -166,7 +166,7 @@ export async function checkDocs(repoRoot = process.cwd()) {
   const corpus = ["docs/cli.md", "docs/deployment.md", "docs/packaging.md"]
     .map((k) => docs.get(k) ?? "")
     .join("\n");
-  for (const v of [...envVars].sort())
+  for (const v of [...envVars].toSorted())
     if (!corpus.includes(v))
       failures.push(
         `Missing documentation for runtime environment variable ${v}`,

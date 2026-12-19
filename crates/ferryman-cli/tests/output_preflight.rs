@@ -5,8 +5,8 @@ use std::{
     path::Path,
     process::Command,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
@@ -24,8 +24,9 @@ fn docx(path: &Path) {
 
 fn pdf(path: &Path) {
     use lopdf::{
+        Object, Stream,
         content::{Content, Operation},
-        dictionary, Object, Stream,
+        dictionary,
     };
     let mut doc = lopdf::Document::with_version("1.7");
     let pages = doc.new_object_id();

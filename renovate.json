@@ -1,0 +1,48 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests",
+    "docker:pinDigests",
+    ":dependencyDashboard"
+  ],
+  "minimumReleaseAge": "7 days",
+  "prConcurrentLimit": 5,
+  "packageRules": [
+    {
+      "description": "Group non-major Cargo updates to reduce PR noise",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "cargo non-major dependencies"
+    },
+    {
+      "description": "Group non-major Bun/npm updates",
+      "matchManagers": ["npm"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "frontend non-major dependencies"
+    },
+    {
+      "description": "Group GitHub Actions digest/version updates",
+      "matchManagers": ["github-actions"],
+      "groupName": "github-actions"
+    },
+    {
+      "description": "Hold TypeScript on 6.x until vue-tsc supports TS 7",
+      "matchManagers": ["npm"],
+      "matchPackageNames": ["typescript"],
+      "allowedVersions": "<7.0.0"
+    },
+    {
+      "description": "Hold lopdf to match pdf-extract OutputDev ABI",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["lopdf"],
+      "allowedVersions": "0.42.x"
+    },
+    {
+      "description": "Hold rusqlite to match tokio-rusqlite ABI",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["rusqlite"],
+      "allowedVersions": "0.43.x"
+    }
+  ]
+}

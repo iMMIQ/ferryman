@@ -1,7 +1,7 @@
 //! PDF backend: geometric paragraph extraction + krilla rendering merged into lopdf.
 
 use crate::format::{Document, OutputMode, Segment, SegmentId};
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use krilla::color::rgb;
 use krilla::geom::{PathBuilder, Point, Rect, Transform};
 use krilla::page::PageSettings;
@@ -22,8 +22,8 @@ mod extract;
 mod text;
 
 use extract::{
-    build_paragraphs, merge_across_pages, normalize_cid_widths, page_cols, rot, GeoCollector,
-    MediaBoxGeo, PageCols, Para,
+    GeoCollector, MediaBoxGeo, PageCols, Para, build_paragraphs, merge_across_pages,
+    normalize_cid_widths, page_cols, rot,
 };
 pub use text::PdfFont;
 
@@ -487,10 +487,10 @@ fn prefix_font_keys(
     }
     let mut content = lopdf::content::Content::decode(stream)?;
     for op in &mut content.operations {
-        if op.operator == "Tf" {
-            if let Some(Object::Name(name)) = op.operands.first_mut() {
-                *name = [b"Fer_".as_slice(), name.as_slice()].concat();
-            }
+        if op.operator == "Tf"
+            && let Some(Object::Name(name)) = op.operands.first_mut()
+        {
+            *name = [b"Fer_".as_slice(), name.as_slice()].concat();
         }
     }
     Ok((Object::Dictionary(res), content.encode()?))

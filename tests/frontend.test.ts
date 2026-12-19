@@ -2,7 +2,12 @@ import { test, beforeAll, afterAll } from "bun:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { api, ApiError } from "../web/src/lib/api";
-import { bytes, outputName } from "../web/src/lib/format";
+import {
+  bytes,
+  fileExtension,
+  formatDuration,
+  outputName,
+} from "../web/src/lib/format";
 
 let server: http.Server, origin: string;
 
@@ -68,4 +73,7 @@ test("format helpers compute output names and byte sizes", () => {
   assert.equal(outputName("notes.txt", "replace"), "notes.translated.txt");
   assert.equal(bytes(512), "512 B");
   assert.equal(bytes(2048), "2.0 KiB");
+  assert.equal(fileExtension("path/to/My.Book.EPUB"), "epub");
+  assert.equal(formatDuration(45), "45s");
+  assert.equal(formatDuration(125), "2m 5s");
 });

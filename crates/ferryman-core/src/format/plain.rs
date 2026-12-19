@@ -285,7 +285,10 @@ mod tests {
         );
         assert!(out.starts_with("WEBVTT\n\n") && out.contains("Hi\n嗨"));
 
-        let ass = PlainDoc::parse("[Events]\nFormat: Start, Text\nDialogue: 0:00:01,{\\an5}Line, with comma\nComment: 0:00:02,skip\n", PlainKind::Ass);
+        let ass = PlainDoc::parse(
+            "[Events]\nFormat: Start, Text\nDialogue: 0:00:01,{\\an5}Line, with comma\nComment: 0:00:02,skip\n",
+            PlainKind::Ass,
+        );
         let segs = ass.segments();
         assert_eq!(segs[0].text, "Line, with comma");
         let out = ass.render(

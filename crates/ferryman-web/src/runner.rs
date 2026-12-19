@@ -2,8 +2,8 @@
 
 use super::storage::{ensure_safe_output_parent, file_sha256};
 use super::{AppState, JobEntry, JobStatus, MAX_ACTIVE_JOBS};
-use anyhow::{bail, ensure, Context, Result};
-use ferryman::batch::{run_batch_controlled, BatchOpts, BatchProgress};
+use anyhow::{Context, Result, bail, ensure};
+use ferryman::batch::{BatchOpts, BatchProgress, run_batch_controlled};
 use ferryman::{cache::Cache, engine::Engine};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::{sync::watch, task::JoinSet};
 use tokio_util::sync::CancellationToken;
-use tracing::{warn, Instrument};
+use tracing::{Instrument, warn};
 use uuid::Uuid;
 
 async fn mutate_emit(

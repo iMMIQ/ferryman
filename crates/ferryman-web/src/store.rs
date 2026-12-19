@@ -1,15 +1,15 @@
 //! SQLite single source of truth (jobs, models, receipts), AEAD API-key cipher, and sweeper.
 
-use super::jobs::JobPhase;
+use super::jobs::{JobPhase, JobPhaseCounts};
 use super::models::StoredModel;
 use super::{
-    now_epoch_seconds, AppState, JobEntry, JobRecord, JobStatus, StorageKind, JOB_SWEEP_BATCH,
+    AppState, JOB_SWEEP_BATCH, JobEntry, JobRecord, JobStatus, StorageKind, now_epoch_seconds,
 };
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use ferryman::{format::OutputMode, model_api::TranslationSettings};
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use ring::rand::{SecureRandom, SystemRandom};
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -90,6 +90,7 @@ pub(crate) struct JobPage {
     pub(crate) jobs: Vec<JobRecord>,
     pub(crate) next_cursor: Option<JobCursor>,
     pub(crate) total: usize,
+    pub(crate) counts: JobPhaseCounts,
 }
 pub(crate) enum RetryJobOutcome {
     Retried(Box<JobEntry>),
@@ -407,32 +408,79 @@ impl JobStore {
         &self,
         owner: String,
         phase: Option<JobPhase>,
+        query: Option<String>,
         cursor: Option<JobCursor>,
         limit: usize,
     ) -> Result<JobPage> {
         self.call(move |c| {
+            let like = query.as_deref().map(escape_like_pattern);
+            let q_sql = if like.is_some() {
+                " AND lower(json_extract(data,'$.record.filename')) LIKE ?2 ESCAPE '\\'"
+            } else {
+                ""
+            };
+            let counts_sql = format!(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(CASE WHEN status='queued' THEN 1 ELSE 0 END),0),
+                        COALESCE(SUM(CASE WHEN status IN ('starting_model','translating','writing') THEN 1 ELSE 0 END),0),
+                        COALESCE(SUM(CASE WHEN status='completed' AND failed_segments=0 THEN 1 ELSE 0 END),0),
+                        COALESCE(SUM(CASE WHEN status='completed' AND failed_segments>0 THEN 1 ELSE 0 END),0),
+                        COALESCE(SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END),0),
+                        COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END),0)
+                 FROM jobs WHERE owner=?1{q_sql}"
+            );
+            let counts = if let Some(ref pat) = like {
+                c.query_row(&counts_sql, params![owner, pat], row_to_counts)?
+            } else {
+                c.query_row(&counts_sql, params![owner], row_to_counts)?
+            };
+            let total = match phase {
+                None => counts.all,
+                Some(JobPhase::Queued) => counts.queued,
+                Some(JobPhase::InProgress) => counts.in_progress,
+                Some(JobPhase::Completed) => counts.completed,
+                Some(JobPhase::Partial) => counts.partial,
+                Some(JobPhase::Cancelled) => counts.cancelled,
+                Some(JobPhase::Failed) => counts.failed,
+            };
             let f = phase.map(JobPhase::sql_filter).unwrap_or_default();
-            let total = c.query_row(&format!("SELECT COUNT(*) FROM jobs WHERE owner=?1{f}"), [&owner], |r| r.get::<_, i64>(0))? as usize;
-            let sql = format!("SELECT data FROM jobs WHERE owner=?1{f} AND (?2 IS NULL OR created_at<?2 OR (created_at=?2 AND id<?3)) ORDER BY created_at DESC,id DESC LIMIT ?4");
-            let mut st = c.prepare(&sql)?;
-            let (cts, cid) = (cursor.as_ref().map(|x| x.created_at as i64), cursor.as_ref().map(|x| x.id.to_string()));
-            let mut jobs: Vec<JobRecord> = st
-                .query_map(params![owner, cts, cid, (limit + 1) as i64], |r| r.get::<_, String>(0))?
-                .map(|raw| Ok(serde_json::from_str::<JobEntry>(&raw?)?.record))
-                .collect::<Result<_>>()?;
+            let (cts, cid) = (
+                cursor.as_ref().map(|x| x.created_at as i64),
+                cursor.as_ref().map(|x| x.id.to_string()),
+            );
+            let mut jobs: Vec<JobRecord> = if let Some(ref pat) = like {
+                let sql = format!(
+                    "SELECT data FROM jobs WHERE owner=?1{f} AND lower(json_extract(data,'$.record.filename')) LIKE ?2 ESCAPE '\\' AND (?3 IS NULL OR created_at<?3 OR (created_at=?3 AND id<?4)) ORDER BY created_at DESC,id DESC LIMIT ?5"
+                );
+                let mut st = c.prepare(&sql)?;
+                st.query_map(params![owner, pat, cts, cid, (limit + 1) as i64], |r| r.get::<_, String>(0))?
+                    .map(|raw| Ok(serde_json::from_str::<JobEntry>(&raw?)?.record))
+                    .collect::<Result<_>>()?
+            } else {
+                let sql = format!(
+                    "SELECT data FROM jobs WHERE owner=?1{f} AND (?2 IS NULL OR created_at<?2 OR (created_at=?2 AND id<?3)) ORDER BY created_at DESC,id DESC LIMIT ?4"
+                );
+                let mut st = c.prepare(&sql)?;
+                st.query_map(params![owner, cts, cid, (limit + 1) as i64], |r| r.get::<_, String>(0))?
+                    .map(|raw| Ok(serde_json::from_str::<JobEntry>(&raw?)?.record))
+                    .collect::<Result<_>>()?
+            };
             let more = jobs.len() > limit;
             jobs.truncate(limit);
-            let next_cursor = more.then(|| jobs.last()).flatten().map(|j| JobCursor { created_at: j.created_at, id: j.id });
-            Ok(JobPage { jobs, next_cursor, total })
-        }).await
+            let next_cursor = more
+                .then(|| jobs.last())
+                .flatten()
+                .map(|j| JobCursor { created_at: j.created_at, id: j.id });
+            Ok(JobPage { jobs, next_cursor, total, counts })
+        })
+        .await
     }
 
     pub(crate) async fn list_active(&self, owner: String) -> Result<Vec<JobRecord>> {
         self.call(move |c| {
             let sql = format!("SELECT data FROM jobs WHERE owner=?1 AND status IN {ACTIVE_SQL} ORDER BY created_at DESC,id DESC");
             let mut st = c.prepare(&sql)?;
-            let out = st.query_map([owner], |r| r.get::<_, String>(0))?.map(|raw| Ok(serde_json::from_str::<JobEntry>(&raw?)?.record)).collect();
-            out
+            st.query_map([owner], |r| r.get::<_, String>(0))?.map(|raw| Ok(serde_json::from_str::<JobEntry>(&raw?)?.record)).collect()
         }).await
     }
 
@@ -457,8 +505,7 @@ impl JobStore {
         self.call(move |c| {
             let sql = format!("SELECT data FROM jobs WHERE status IN {TERMINAL_SQL} AND updated_at<?1 ORDER BY updated_at ASC,id ASC LIMIT ?2");
             let mut st = c.prepare(&sql)?;
-            let out = st.query_map(params![cutoff as i64, limit as i64], |r| r.get::<_, String>(0))?.map(|raw| Ok(serde_json::from_str(&raw?)?)).collect();
-            out
+            st.query_map(params![cutoff as i64, limit as i64], |r| r.get::<_, String>(0))?.map(|raw| Ok(serde_json::from_str(&raw?)?)).collect()
         }).await
     }
 
@@ -620,11 +667,11 @@ pub(crate) async fn sweep_terminal_jobs(state: &AppState, retention: Duration) {
             if !e.record.status.is_terminal() || e.record.updated_at >= cutoff {
                 continue;
             }
-            if let Err(err) = tokio::fs::remove_dir_all(&e.dir).await {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    warn!(id = %e.record.id, %err, "remove expired job dir");
-                    continue;
-                }
+            if let Err(err) = tokio::fs::remove_dir_all(&e.dir).await
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(id = %e.record.id, %err, "remove expired job dir");
+                continue;
             }
             removed += usize::from(
                 state
@@ -715,4 +762,29 @@ pub(crate) fn evict_cache_dir(
         }
     }
     removed
+}
+
+fn escape_like_pattern(q: &str) -> String {
+    let mut out = String::with_capacity(q.len() + 2);
+    out.push('%');
+    for ch in q.to_lowercase().chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
+fn row_to_counts(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobPhaseCounts> {
+    Ok(JobPhaseCounts {
+        all: r.get::<_, i64>(0)? as usize,
+        queued: r.get::<_, i64>(1)? as usize,
+        in_progress: r.get::<_, i64>(2)? as usize,
+        completed: r.get::<_, i64>(3)? as usize,
+        partial: r.get::<_, i64>(4)? as usize,
+        cancelled: r.get::<_, i64>(5)? as usize,
+        failed: r.get::<_, i64>(6)? as usize,
+    })
 }

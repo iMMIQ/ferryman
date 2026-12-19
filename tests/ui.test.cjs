@@ -173,16 +173,40 @@ async function withPage(
       };
     else if (u.pathname === "/api/jobs") {
       const p = u.searchParams.get("phase");
-      const list = s.jobs.filter(
+      const q = (u.searchParams.get("q") || "").trim().toLowerCase();
+      const matched = s.jobs.filter(
+        (j) => !q || j.filename.toLowerCase().includes(q),
+      );
+      const counts = {
+        all: matched.length,
+        queued: matched.filter((j) => j.status === "queued").length,
+        in_progress: matched.filter((j) =>
+          ["starting_model", "translating", "writing"].includes(j.status),
+        ).length,
+        completed: matched.filter(
+          (j) => j.status === "completed" && !j.failed_segments,
+        ).length,
+        partial: matched.filter(
+          (j) => j.status === "completed" && j.failed_segments > 0,
+        ).length,
+        cancelled: matched.filter((j) => j.status === "cancelled").length,
+        failed: matched.filter((j) => j.status === "failed").length,
+      };
+      const list = matched.filter(
         (j) =>
           !p ||
           (p === "in_progress"
-            ? ["translating", "writing"].includes(j.status)
-            : j.status === p),
+            ? ["starting_model", "translating", "writing"].includes(j.status)
+            : p === "partial"
+              ? j.status === "completed" && j.failed_segments > 0
+              : p === "completed"
+                ? j.status === "completed" && !j.failed_segments
+                : j.status === p),
       );
       data = {
         jobs: s.listLimit ? list.slice(0, s.listLimit) : list,
         total: list.length,
+        counts,
         next_cursor: null,
       };
     } else if (/^\/api\/jobs\/[^/]+$/.test(u.pathname))
@@ -266,11 +290,13 @@ test("dialogs trap focus, honor reduced motion, and restore opener on Escape", (
   withPage(page, async (page, _, $) => {
     await page.emulateMedia({ reducedMotion: "no-preference" });
     await $("#models-open").click();
+    await expect($("#models-workspace")).toBeVisible();
+    await $("#add-custom-model").click();
     const d = $("#model-dialog");
     await expect(d).toBeVisible();
     assert.equal(
       await d.evaluate((el) => getComputedStyle(el).animationName),
-      "dialog-enter",
+      "drawer-enter",
     );
     await page.emulateMedia({ reducedMotion: "reduce" });
     assert.equal(
@@ -288,7 +314,7 @@ test("dialogs trap focus, honor reduced motion, and restore opener on Escape", (
     }
     await page.keyboard.press("Escape");
     await expect(d).toHaveCount(0);
-    await expect($("#models-open")).toBeFocused();
+    await expect($("#add-custom-model")).toBeFocused();
     await $('button[data-workspace="jobs"]').click();
     await $('button[data-workspace="create"]').click();
     assert.equal(await $(".submit-panel").evaluate((el) => el.inert), false);
@@ -473,13 +499,10 @@ test("multi-file validation, drag-drop size check, upload preview and invalid re
       await $('input[name="mode"][value="replace"]').check();
       s.invalidUpload = true;
       await $("#submit-job").click();
-      await expect($("#submission-summary")).toContainText(/2 个任务/);
-      await $("#confirm-submit").click();
       await expect($("#submission-error")).toContainText("有效的任务记录");
       await expect($("#upload-list li")).toHaveCount(2);
       s.invalidUpload = false;
       await $("#submit-job").click();
-      await $("#confirm-submit").click();
       await page.waitForFunction(
         () => !document.querySelector("#submit-job").disabled,
       );
@@ -498,7 +521,6 @@ test("cancel upload retains unsubmitted files", ({ page }) =>
     s.delayUpload = true;
     await $("#file-input").setInputFiles(txt("keep.txt", "keep"));
     await $("#submit-job").click();
-    await $("#confirm-submit").click();
     await $("#cancel-upload").click();
     await page.waitForFunction(
       () => !document.querySelector("#submit-job").disabled,
@@ -602,14 +624,12 @@ test("late directory responses cannot overwrite active storage", ({ page }) =>
     await expect($("#folder-dialog")).not.toContainText(/OLD_DOCS/);
   }));
 
-test("models dialog displays concurrency, discovery errors, and custom API CRUD", ({
+test("models workspace displays concurrency, discovery errors, presets, and custom API CRUD", ({
   page,
 }) =>
   withPage(page, async (page, s, $) => {
     await $("#models-open").click();
-    await expect(
-      page.getByRole("dialog", { name: "模型与 API", exact: true }),
-    ).toBeVisible();
+    await expect($("#models-workspace")).toBeVisible();
     await $(".model-details").first().locator("summary").click();
     await expect(
       $(".model-details").first().locator('dt:has-text("服务端并发上限") + dd'),
@@ -626,7 +646,9 @@ test("models dialog displays concurrency, discovery errors, and custom API CRUD"
       .toBeGreaterThan(0);
     let saved;
     await page.route("**/api/models/probe", (r) =>
-      r.fulfill({ json: { models: ["my-chat"], context_length: 4096 } }),
+      r.fulfill({
+        json: { models: ["my-chat", "alt-chat"], context_length: 4096 },
+      }),
     );
     await page.route("**/api/models", (r) =>
       r.request().method() === "POST"
@@ -634,12 +656,17 @@ test("models dialog displays concurrency, discovery errors, and custom API CRUD"
         : r.fulfill({ json: s.catalogue }),
     );
     await $("#add-custom-model").click();
+    await $(".provider-presets button").filter({ hasText: "DeepSeek" }).click();
+    await expect($('[name="api_base_url"]')).toHaveValue(
+      "https://api.deepseek.com/v1",
+    );
     await $('[name="api_name"]').fill("自定义聊天模型");
     await $('[name="api_base_url"]').fill("https://example.test/v1");
     await $('[name="api_key"]').fill("test-key");
     await $("#read-api-models").click();
     await expect($('[name="api_model_id"]')).toHaveValue("my-chat");
     await expect($('[name="api_context"]')).toHaveValue("4096");
+    await expect($(".probe-chips button")).toHaveCount(2);
     await page.getByRole("button", { name: "保存 API", exact: true }).click();
     await expect($("#custom-api-form")).toHaveCount(0);
     assert.equal(saved.api_key, "test-key");
@@ -648,7 +675,7 @@ test("models dialog displays concurrency, discovery errors, and custom API CRUD"
       r.fulfill({ status: 502, json: { error: "尚未获得微服用户授权" } }),
     );
     await $("#discover-models").click();
-    await expect($("#model-dialog")).toContainText("尚未获得微服用户授权");
+    await expect($("#models-workspace")).toContainText("尚未获得微服用户授权");
   }));
 
 test("standalone model manager hides discovery controls", ({ page }) =>
@@ -657,7 +684,7 @@ test("standalone model manager hides discovery controls", ({ page }) =>
     async (page, s, $) => {
       await $("#models-open").click();
       await expect($("#discover-models")).toHaveCount(0);
-      await expect($("#model-dialog")).toContainText("暂无模型");
+      await expect($("#models-workspace")).toContainText("暂无模型");
       assert.equal(
         s.posts.filter((p) => p.path === "/api/models/discover").length,
         0,
@@ -714,7 +741,6 @@ test("mounted retries preserve idempotency key across unrelated uploads", ({
     await $("label.segment").filter({ hasText: "上传文件" }).click();
     await $("#file-input").setInputFiles(txt("unrelated.txt", "u"));
     await $("#submit-job").click();
-    await $("#confirm-submit").click();
     await expect($(".submission-success")).toContainText("已加入 1 个任务");
     await $('button[data-workspace="create"]').click();
     await $("label.segment").filter({ hasText: "文稿与网盘" }).click();
@@ -730,4 +756,26 @@ test("mounted retries preserve idempotency key across unrelated uploads", ({
       .map((p) => JSON.parse(p.body));
     assert.equal(reqs.length, 2);
     assert(reqs[0].request_id && reqs[0].request_id === reqs[1].request_id);
+  }));
+
+test("theme, locale, URL hash, job search, and phase counts work cleanly", ({
+  page,
+}) =>
+  withPage(page, async (page, _, $) => {
+    await $("#theme-toggle").click();
+    await $("#theme-toggle").click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+    await $('[data-locale="en"]').click();
+    await expect($("#workspace-title")).toHaveText("New Translation");
+    await $('[data-locale="ja"]').click();
+    await expect($("#workspace-title")).toHaveText("新規翻訳");
+    await $('[data-locale="zh-CN"]').click();
+    await expect($("#workspace-title")).toHaveText("新建翻译");
+
+    await $('button[data-workspace="jobs"]').click();
+    assert.equal(new URL(page.url()).hash, "#jobs");
+    await expect($('[data-job-phase="failed"] .filter-count')).toHaveText("1");
+    await $("#jobs-search").fill("财务");
+    await expect($("#jobs-body tr")).toHaveCount(1);
+    await expect($('tr[data-id="two"]')).toBeVisible();
   }));

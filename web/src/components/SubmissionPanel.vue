@@ -19,8 +19,11 @@ import type {
 } from "../lib/types";
 import { api, json, isCancelled, uploadForm } from "../lib/api";
 import { bytes, pathLabel, errorText, outputName } from "../lib/format";
+import { t } from "../composables/useI18n";
+import { useToast } from "../composables/useToast";
 import AppIcon from "./ui/AppIcon.vue";
 import AppDialog from "./ui/AppDialog.vue";
+import FormatBadge from "./ui/FormatBadge.vue";
 import Seg from "./ui/Seg.vue";
 import FolderPicker from "./FolderPicker.vue";
 
@@ -29,6 +32,8 @@ const props = defineProps<{
   completed: (ids: string[], msg: string) => Promise<void>;
 }>();
 defineEmits<{ "manage-models": [] }>();
+
+const toast = useToast();
 
 const EXTS = new Set([
   "epub",
@@ -43,7 +48,19 @@ const EXTS = new Set([
   "md",
   "markdown",
 ]);
+const FORMAT_PILLS = [
+  "EPUB",
+  "DOCX",
+  "PDF",
+  "MD",
+  "TXT",
+  "SRT",
+  "VTT",
+  "ASS",
+  "LRC",
+];
 const KEY = "ferryman-mounted-submission";
+const PREFS_KEY = "ferryman-composer-prefs";
 const langs = [
   "中文",
   "English",
@@ -53,19 +70,32 @@ const langs = [
   "Deutsch",
   "Español",
 ];
-const srcOpts = [
-  ["upload", "上传文件"],
-  ["mounted", "文稿与网盘"],
-] as const;
-const modeOpts = [
-  ["bilingual", "双语对照"],
-  ["replace", "仅译文"],
-] as const;
-const stratOpts = [
-  ["sibling_suffix", "保存副本"],
-  ["sibling_overwrite", "覆盖原文件"],
-  ["directory", "统一目录"],
-] as const;
+const quickLangs = ["中文", "English", "日本語", "한국어"];
+
+const srcOpts = computed(
+  () =>
+    [
+      ["upload", t("create.sourceUpload")],
+      ["mounted", t("create.sourceMounted")],
+    ] as const,
+);
+const stratOpts = computed(
+  () =>
+    [
+      ["sibling_suffix", t("create.strategySuffix")],
+      ["sibling_overwrite", t("create.strategyOverwrite")],
+      ["directory", t("create.strategyDirectory")],
+    ] as const,
+);
+
+function loadPrefs() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PREFS_KEY) || "null");
+    if (raw && typeof raw === "object") return raw as Record<string, unknown>;
+  } catch {}
+  return {};
+}
+const savedPrefs = loadPrefs();
 
 const s = reactive({
   stage: "editing" as "editing" | "previewing" | "confirming" | "submitting",
@@ -73,13 +103,24 @@ const s = reactive({
   files: [] as File[],
   sources: [] as Source[],
   save: null as Source | null,
-  model_id: "",
-  target: "中文",
-  mode: "bilingual" as "bilingual" | "replace",
+  model_id: typeof savedPrefs.model_id === "string" ? savedPrefs.model_id : "",
+  target: typeof savedPrefs.target === "string" ? savedPrefs.target : "中文",
+  mode: (savedPrefs.mode === "replace" ? "replace" : "bilingual") as
+    "bilingual" | "replace",
   strategy: "sibling_suffix" as RequestData["save_strategy"],
-  batch: 25,
-  context: 5,
-  cache: true,
+  batch:
+    typeof savedPrefs.batch === "number" &&
+    savedPrefs.batch >= 1 &&
+    savedPrefs.batch <= 100
+      ? savedPrefs.batch
+      : 25,
+  context:
+    typeof savedPrefs.context === "number" &&
+    savedPrefs.context >= 0 &&
+    savedPrefs.context <= 50
+      ? savedPrefs.context
+      : 5,
+  cache: typeof savedPrefs.cache === "boolean" ? savedPrefs.cache : true,
   maxBytes: 512 * 1024 * 1024,
   validation: "",
   error: "",
@@ -101,6 +142,17 @@ const overwrite = computed(() =>
 const showSave = computed(
   () => s.sourceMode === "upload" || s.strategy === "directory",
 );
+const settingsSummary = computed(() => {
+  const parts: string[] = [];
+  if (s.save) parts.push(pathLabel(s.save.storage, s.save.path));
+  if (s.batch !== 25 || s.context !== 5)
+    parts.push(
+      t("create.summaryBatch", { batch: s.batch, context: s.context }),
+    );
+  if (!s.cache) parts.push(t("create.cacheSummaryOff"));
+  return parts.join(" · ");
+});
+
 const pickerOpen = ref(false);
 const pickerPurpose = ref<"source" | "save">("source");
 const fileInput = ref<HTMLInputElement>();
@@ -125,11 +177,32 @@ try {
 } catch {}
 const saveAttempt = () => {
   try {
-    attempt
-      ? sessionStorage.setItem(KEY, JSON.stringify(attempt))
-      : sessionStorage.removeItem(KEY);
+    if (attempt) {
+      sessionStorage.setItem(KEY, JSON.stringify(attempt));
+    } else {
+      sessionStorage.removeItem(KEY);
+    }
   } catch {}
 };
+
+watch(
+  () => [s.target, s.mode, s.model_id, s.batch, s.context, s.cache],
+  () => {
+    try {
+      localStorage.setItem(
+        PREFS_KEY,
+        JSON.stringify({
+          target: s.target,
+          mode: s.mode,
+          model_id: s.model_id,
+          batch: s.batch,
+          context: s.context,
+          cache: s.cache,
+        }),
+      );
+    } catch {}
+  },
+);
 
 onMounted(() =>
   api<ClientConfig>("/api/config")
@@ -147,8 +220,11 @@ watch(
 watch(
   () => props.models.models.value,
   (list) => {
-    if (!s.model_id && !locked.value)
+    if (locked.value) return;
+    const stillValid = list.some((m) => m.target.id === s.model_id);
+    if (!s.model_id || !stillValid) {
       s.model_id = list.find((m) => m.available)?.target.id || "";
+    }
   },
   { immediate: true },
 );
@@ -158,9 +234,12 @@ function addFiles(files: File[]) {
   const errs: string[] = [];
   for (const f of files) {
     const ext = f.name.split(".").at(-1)?.toLowerCase() || "";
-    if (!EXTS.has(ext)) errs.push(`${f.name}：不支持的格式`);
+    if (!EXTS.has(ext))
+      errs.push(t("create.unsupportedFormat", { name: f.name }));
     else if (f.size > s.maxBytes)
-      errs.push(`${f.name}：超过 ${bytes(s.maxBytes)}`);
+      errs.push(
+        t("create.exceedsLimit", { name: f.name, max: bytes(s.maxBytes) }),
+      );
     else if (
       !s.files.some(
         (x) =>
@@ -173,6 +252,13 @@ function addFiles(files: File[]) {
   }
   s.validation = errs.join("；");
 }
+
+function addDroppedFiles(files: File[]) {
+  if (locked.value) return;
+  s.sourceMode = "upload";
+  addFiles(files);
+}
+
 const onPick = (e: Event) => {
   const el = e.target as HTMLInputElement;
   addFiles([...(el.files || [])]);
@@ -214,13 +300,12 @@ async function preview() {
   if (locked.value) return;
   s.error = s.result = "";
   if (s.sourceMode === "upload" && !s.files.length)
-    return void (s.error = "请先选择至少一个文档。");
+    return void (s.error = t("create.errNoFiles"));
   if (s.sourceMode === "mounted" && !s.sources.length)
-    return void (s.error = "请选择来源文件或目录。");
+    return void (s.error = t("create.errNoSources"));
   if (s.sourceMode === "mounted" && s.strategy === "directory" && !s.save)
-    return void (s.error = "请选择保存目录。");
-  if (!s.model_id)
-    return void (s.error = "请先选择翻译模型，或在模型与 API 中添加服务。");
+    return void (s.error = t("create.errNoSaveDir"));
+  if (!s.model_id) return void (s.error = t("create.errNoModel"));
 
   const save = showSave.value && s.save ? { ...s.save } : null;
   const data: RequestData = {
@@ -266,7 +351,7 @@ async function preview() {
         const name = outputName(f.name, data.mode);
         const skip =
           save && (existing.has(name) || seen.has(name))
-            ? "输出文件已存在或同批文件重名，不会覆盖"
+            ? t("create.skippedConflict")
             : null;
         seen.add(name);
         return {
@@ -290,10 +375,25 @@ async function preview() {
     };
     s.preview = result;
     s.acknowledged = false;
+
+    const hasSkips = result.files.some((f) => !!f.skip_reason);
+    const hasOverwrite = result.files.some(
+      (f) => f.overwrite && !f.skip_reason,
+    );
+    if (
+      sourceMode === "upload" &&
+      !hasSkips &&
+      !hasOverwrite &&
+      result.eligible_count > 0
+    ) {
+      s.stage = "confirming";
+      await submit();
+      return;
+    }
     s.stage = "confirming";
   } catch (e) {
     if (!isCancelled(e) && ctrl === previewCtrl) {
-      s.error = `无法预览：${errorText(e)}`;
+      s.error = t("create.errPreview", { reason: errorText(e) });
       s.stage = "editing";
     }
   }
@@ -326,12 +426,15 @@ async function submit() {
   try {
     if (cap.sourceMode === "upload") {
       for (const [i, file] of cap.files.entries()) {
-        if (cancelled)
-          throw new Error("已停止后续上传；已经加入队列的任务不会取消。");
+        if (cancelled) throw new Error(t("create.uploadCancelled"));
         Object.assign(s, {
           uploading: true,
           progress: 0,
-          uploadLabel: `上传 ${i + 1}/${cap.files.length}：${file.name}`,
+          uploadLabel: t("create.uploadItem", {
+            index: i + 1,
+            total: cap.files.length,
+            name: file.name,
+          }),
         });
         const form = new FormData();
         form.append("file", file);
@@ -373,18 +476,21 @@ async function submit() {
         (res.skipped_generated || 0) +
         (res.skipped_incompatible || 0) +
         (res.skipped_unsupported || 0);
-      if (sk)
-        s.result = `已加入 ${added} 个任务；提交时重新检查并跳过 ${sk} 个文件。`;
+      if (sk) s.result = t("create.createdWithSkipped", { added, skipped: sk });
       attempt = undefined;
       saveAttempt();
     }
-    if (!s.result) s.result = `已加入 ${added} 个任务，将自动开始翻译。`;
+    if (!s.result) s.result = t("create.createdSuccess", { added });
+    toast.success(s.result);
     await props.completed(ids, s.result);
   } catch (e) {
     s.error =
       cap.sourceMode === "mounted"
-        ? `${errorText(e)} 请先刷新任务列表核实；以相同设置重试将查询原提交结果，不会重复创建任务。`
-        : `${added ? `已加入 ${added} 个任务。` : ""}${errorText(e)} 未确认的文件已保留，请先核实任务列表。`;
+        ? t("create.errMountedRetry", { reason: errorText(e) })
+        : t("create.errUploadRetry", {
+            prefix: added ? t("create.errUploadPrefix", { added }) : "",
+            reason: errorText(e),
+          });
   } finally {
     activeXhr = snap = undefined;
     s.uploading = false;
@@ -395,17 +501,26 @@ async function submit() {
 
 const summary = computed(() =>
   s.preview && snap
-    ? `将创建 ${snap.preview.eligible_count} 个任务，跳过 ${snap.preview.files.length - snap.preview.eligible_count} 个文件 · ${snap.request.target} · ${snap.request.mode === "replace" ? "仅译文" : "双语对照"}`
+    ? t("create.confirmSummary", {
+        eligible: snap.preview.eligible_count,
+        skipped: snap.preview.files.length - snap.preview.eligible_count,
+        target: snap.request.target,
+        mode:
+          snap.request.mode === "replace"
+            ? t("mode.replace")
+            : t("mode.bilingual"),
+      })
     : "",
 );
 const reveal = (e: Event) => {
   const d = (e.target as HTMLElement).closest("details");
   if (d) d.open = true;
 };
-defineExpose({ chooseFile });
+
+defineExpose({ chooseFile, addDroppedFiles });
 </script>
 <template>
-  <section class="submit-panel" aria-label="新建翻译">
+  <section class="submit-panel" :aria-label="t('create.title')">
     <form
       id="job-form"
       class="stack"
@@ -414,34 +529,45 @@ defineExpose({ chooseFile });
       @invalid.capture="reveal"
     >
       <fieldset class="draft-fields stack" :disabled="locked">
-        <section class="source-section stack">
-          <div class="row between">
+        <section class="source-section card composer-card stack">
+          <div class="row between wrap">
             <h2>
               {{
                 s.sourceMode === "upload" && s.files.length
-                  ? `${s.files.length} 个文件`
-                  : "选择文件"
+                  ? t("create.filesCount", { count: s.files.length })
+                  : t("create.filesHeading")
               }}
             </h2>
-            <button
-              v-if="s.sourceMode === 'upload'"
-              id="add-files"
-              type="button"
-              class="ghost"
-              @click="chooseFile"
-            >
-              <AppIcon name="plus" :size="16" />添加文件
-            </button>
+            <div v-if="s.sourceMode === 'upload'" class="row">
+              <button
+                v-if="s.files.length"
+                type="button"
+                class="ghost btn-sm"
+                @click="s.files = []"
+              >
+                {{ t("create.clearFiles") }}
+              </button>
+              <button
+                id="add-files"
+                type="button"
+                class="ghost btn-sm"
+                @click="chooseFile"
+              >
+                <AppIcon name="plus" :size="15" />{{ t("create.addFiles") }}
+              </button>
+            </div>
           </div>
+
           <Seg
             v-model="s.sourceMode"
             name="source"
-            label="翻译来源"
+            :label="t('create.sourceLabel')"
             :options="srcOpts"
           />
+
           <div
             v-show="s.sourceMode === 'upload'"
-            class="upload-area"
+            class="upload-area stack-sm"
             :class="{ dragging }"
             @dragover.prevent="dragging = !locked"
             @dragleave.prevent="dragging = false"
@@ -461,55 +587,71 @@ defineExpose({ chooseFile });
               id="drop-zone"
               for="file-input"
               class="drop-zone"
-              ><AppIcon name="upload" :size="28" /><strong
-                >拖入文档，或选择文件</strong
-              ></label
             >
-            <details v-if="!s.files.length" class="muted">
-              <summary>支持格式与大小</summary>
-              <p id="upload-hint">
-                EPUB、DOCX、PDF、TXT、Markdown、字幕 · 单文件最大
-                {{ bytes(s.maxBytes) }}
-              </p>
-            </details>
+              <span class="drop-zone-icon">
+                <AppIcon name="upload" :size="22" />
+              </span>
+              <strong>{{ t("create.dropTitle") }}</strong>
+              <span id="upload-hint" class="muted">{{
+                t("create.dropHint", { max: bytes(s.maxBytes) })
+              }}</span>
+              <span class="drop-formats" aria-hidden="true">
+                <span
+                  v-for="fmt in FORMAT_PILLS"
+                  :key="fmt"
+                  class="drop-format-pill"
+                  >{{ fmt }}</span
+                >
+              </span>
+            </label>
+
             <TransitionGroup
               id="upload-list"
               tag="ul"
               name="list"
-              class="upload-list card"
-              aria-label="待上传文件"
+              class="upload-list"
+              :aria-label="t('create.uploadListLabel')"
               @before-leave="(el) => el.setAttribute('inert', '')"
             >
               <li
                 v-for="(file, i) in s.files"
                 :key="`${file.name}:${file.size}:${file.lastModified}`"
               >
-                <span class="file-type" aria-hidden="true"
-                  ><AppIcon name="file"
-                /></span>
-                <span class="upload-filename"
-                  >{{ file.name }}<small>{{ bytes(file.size) }}</small></span
-                >
+                <FormatBadge :filename="file.name" />
+                <span class="upload-filename">
+                  {{ file.name }}
+                  <small class="tabular">
+                    {{ bytes(file.size) }} ·
+                    {{
+                      t("create.outputPreview", {
+                        name: outputName(file.name, s.mode),
+                      })
+                    }}
+                  </small>
+                </span>
                 <button
                   type="button"
-                  class="ghost"
+                  class="ghost icon-btn"
                   :data-remove-file="i"
-                  :aria-label="`移除 ${file.name}`"
+                  :aria-label="t('create.removeFile', { name: file.name })"
                   @click="removeFile(i)"
                 >
-                  ×
+                  <AppIcon name="close" :size="16" />
                 </button>
               </li>
             </TransitionGroup>
+
             <div
               v-if="s.validation"
               id="upload-validation"
               class="notice error"
               role="alert"
             >
+              <AppIcon name="alert" :size="16" />
               <span>{{ s.validation }}</span>
             </div>
           </div>
+
           <button
             v-if="s.sourceMode === 'mounted'"
             id="source-directory"
@@ -517,20 +659,29 @@ defineExpose({ chooseFile });
             class="path-picker"
             @click="pick('source')"
           >
-            <span
-              >来源文件与目录<strong>{{
-                s.sources.length
-                  ? `已选 ${s.sources.length} 项`
-                  : "选择文件或目录"
-              }}</strong></span
-            ><span aria-hidden="true">›</span>
+            <span class="row">
+              <AppIcon name="folder" :size="18" class="folder-icon" />
+              <span>
+                <span class="muted">{{ t("create.pickSource") }}</span>
+                <strong>{{
+                  s.sources.length
+                    ? t("create.selectedItems", { count: s.sources.length })
+                    : t("create.pickSourcePlaceholder")
+                }}</strong>
+              </span>
+            </span>
+            <AppIcon name="chevron-right" :size="16" />
           </button>
         </section>
 
-        <section class="stack">
+        <section class="card composer-card stack">
+          <h2>{{ t("create.settingsHeading") }}</h2>
+
           <div class="grid2">
             <div>
-              <label class="field-label" for="target-language">目标语言</label>
+              <label class="field-label" for="target-language">{{
+                t("create.targetLanguage")
+              }}</label>
               <input
                 id="target-language"
                 v-model="s.target"
@@ -543,13 +694,28 @@ defineExpose({ chooseFile });
               <datalist id="target-languages">
                 <option v-for="l in langs" :key="l" :value="l" />
               </datalist>
+              <div class="quick-chips">
+                <button
+                  v-for="lang in quickLangs"
+                  :key="lang"
+                  type="button"
+                  class="chip-btn"
+                  :aria-pressed="s.target.trim() === lang"
+                  @click="s.target = lang"
+                >
+                  {{ lang }}
+                </button>
+              </div>
             </div>
+
             <div>
-              <label for="translation-preset" class="field-label"
-                >翻译模型</label
-              >
+              <label for="translation-preset" class="field-label">{{
+                t("create.modelLabel")
+              }}</label>
               <select id="translation-preset" v-model="s.model_id">
-                <option value="" disabled>请选择模型</option>
+                <option value="" disabled>
+                  {{ t("create.modelPlaceholder") }}
+                </option>
                 <option
                   v-for="m in models.models.value"
                   :key="m.target.id"
@@ -557,62 +723,129 @@ defineExpose({ chooseFile });
                   :disabled="!m.available"
                 >
                   {{ m.target.name
-                  }}{{ m.source === "custom" ? " · 自定义" : ""
-                  }}{{ !m.available ? " · 不可用" : "" }}
+                  }}{{
+                    m.source === "custom" ? t("create.modelCustomSuffix") : ""
+                  }}{{ !m.available ? t("create.modelUnavailableSuffix") : "" }}
                 </option>
               </select>
-              <button
-                v-if="models.loaded.value && !models.models.value.length"
-                id="configure-models"
-                type="button"
-                class="ghost"
-                @click="$emit('manage-models')"
-              >
-                添加模型
-              </button>
             </div>
           </div>
+
+          <div
+            v-if="models.loaded.value && !models.models.value.length"
+            class="model-empty-callout"
+          >
+            <div class="stack-sm" style="gap: 2px">
+              <strong>{{ t("create.noModelsTitle") }}</strong>
+              <small>{{ t("create.noModelsDesc") }}</small>
+            </div>
+            <button
+              id="configure-models"
+              type="button"
+              class="primary btn-sm"
+              @click="$emit('manage-models')"
+            >
+              {{ t("create.configureModels") }}
+            </button>
+          </div>
+
           <div
             v-if="selModel && !selModel.available"
             class="notice error"
             role="alert"
           >
-            <span>所选模型当前不可用，请选择其他模型。</span>
+            <AppIcon name="alert" :size="16" />
+            <span>{{ t("create.modelUnavailable") }}</span>
           </div>
-          <Seg
-            v-model="s.mode"
-            name="mode"
-            label="输出方式"
-            class="output-options"
-            :options="modeOpts"
-          />
+
+          <fieldset>
+            <legend>{{ t("create.outputMode") }}</legend>
+            <div class="output-mode-grid">
+              <label
+                class="mode-card"
+                :class="{ active: s.mode === 'bilingual' }"
+              >
+                <input
+                  v-model="s.mode"
+                  type="radio"
+                  name="mode"
+                  value="bilingual"
+                />
+                <span class="mode-card-title">
+                  <span>{{ t("mode.bilingual") }}</span>
+                  <AppIcon
+                    v-if="s.mode === 'bilingual'"
+                    name="check"
+                    :size="16"
+                  />
+                </span>
+                <span class="mode-card-desc">{{
+                  t("mode.bilingualDesc")
+                }}</span>
+              </label>
+
+              <label
+                class="mode-card"
+                :class="{ active: s.mode === 'replace' }"
+              >
+                <input
+                  v-model="s.mode"
+                  type="radio"
+                  name="mode"
+                  value="replace"
+                />
+                <span class="mode-card-title">
+                  <span>{{ t("mode.replace") }}</span>
+                  <AppIcon
+                    v-if="s.mode === 'replace'"
+                    name="check"
+                    :size="16"
+                  />
+                </span>
+                <span class="mode-card-desc">{{ t("mode.replaceDesc") }}</span>
+              </label>
+            </div>
+          </fieldset>
+
           <Seg
             v-if="s.sourceMode === 'mounted'"
             v-model="s.strategy"
             name="save_strategy"
-            label="保存方式"
+            :label="t('create.saveStrategy')"
             :options="stratOpts"
           />
+
           <p
             v-if="
               s.sourceMode === 'mounted' && s.strategy === 'sibling_overwrite'
             "
             id="save-hint"
-            class="job-warning"
+            class="notice warn"
           >
-            将覆盖来源文件，提交前需确认
+            <AppIcon name="alert" :size="16" />
+            <span>{{ t("create.overwriteHint") }}</span>
           </p>
+
           <details
             class="settings"
             :open="s.sourceMode === 'mounted' && s.strategy === 'directory'"
           >
             <summary>
-              更多设置<span v-if="s.save">{{
-                pathLabel(s.save.storage, s.save.path)
+              <AppIcon name="sliders" :size="15" />
+              <span>{{ t("create.moreSettings") }}</span>
+              <span v-if="settingsSummary" class="settings-summary-pill">{{
+                settingsSummary
               }}</span>
+              <AppIcon
+                name="chevron-down"
+                :size="16"
+                class="settings-chevron"
+                :style="settingsSummary ? undefined : 'margin-left: auto'"
+              />
             </summary>
+
             <div v-if="showSave">
-              <span class="field-label">保存位置</span>
+              <span class="field-label">{{ t("create.saveLocation") }}</span>
               <div class="row">
                 <button
                   id="save-directory"
@@ -624,24 +857,28 @@ defineExpose({ chooseFile });
                     ><strong>{{
                       s.save
                         ? pathLabel(s.save.storage, s.save.path)
-                        : "完成后下载"
+                        : t("create.downloadAfter")
                     }}</strong></span
-                  ><span aria-hidden="true">›</span>
+                  >
+                  <AppIcon name="chevron-right" :size="16" />
                 </button>
                 <button
                   v-if="s.save"
                   id="clear-save-directory"
                   type="button"
-                  aria-label="清除保存位置"
+                  class="icon-btn"
+                  :aria-label="t('create.clearSaveLocation')"
                   @click="s.save = null"
                 >
-                  ×
+                  <AppIcon name="close" :size="16" />
                 </button>
               </div>
             </div>
+
             <div class="grid2">
-              <label
-                >每批段数<input
+              <label>
+                {{ t("create.batchSize") }}
+                <input
                   v-model.number="s.batch"
                   name="batch_size"
                   type="number"
@@ -649,9 +886,11 @@ defineExpose({ chooseFile });
                   max="100"
                   step="1"
                   required
-              /></label>
-              <label
-                >上下文段数<input
+                />
+              </label>
+              <label>
+                {{ t("create.contextSegments") }}
+                <input
                   v-model.number="s.context"
                   name="context_segments"
                   type="number"
@@ -659,15 +898,14 @@ defineExpose({ chooseFile });
                   max="50"
                   step="1"
                   required
-              /></label>
+                />
+              </label>
             </div>
-            <label class="row check-setting"
-              ><input
-                id="cache-enabled"
-                v-model="s.cache"
-                type="checkbox"
-              />使用翻译缓存</label
-            >
+
+            <label class="row check-setting">
+              <input id="cache-enabled" v-model="s.cache" type="checkbox" />
+              <span>{{ t("create.cacheEnabled") }}</span>
+            </label>
           </details>
         </section>
       </fieldset>
@@ -678,6 +916,7 @@ defineExpose({ chooseFile });
         class="notice error"
         role="alert"
       >
+        <AppIcon name="alert" :size="16" />
         <span>{{ s.error }}</span>
       </div>
       <div
@@ -686,43 +925,55 @@ defineExpose({ chooseFile });
         class="notice info"
         role="status"
       >
+        <AppIcon name="check" :size="16" />
         <span>{{ s.result }}</span>
       </div>
       <div
         v-if="s.stage === 'submitting'"
         id="upload-progress"
-        class="stack"
+        class="card composer-card stack-sm"
         role="status"
       >
-        <label for="upload-meter"
-          >{{ s.uploadLabel || "正在准备任务…" }}
-          {{
-            s.uploading && s.progress !== null ? `${s.progress}%` : ""
-          }}</label
-        >
+        <div class="row between">
+          <label for="upload-meter" class="tabular">
+            {{ s.uploadLabel || t("create.uploadPreparing") }}
+            {{ s.uploading && s.progress !== null ? `${s.progress}%` : "" }}
+          </label>
+          <button
+            v-if="s.sourceMode === 'upload'"
+            id="cancel-upload"
+            type="button"
+            class="btn-sm"
+            @click="cancelUpload"
+          >
+            {{ t("create.cancelUpload") }}
+          </button>
+        </div>
         <progress
           v-if="s.uploading"
           id="upload-meter"
           :value="s.progress ?? undefined"
           max="100"
         />
-        <button
-          v-if="s.sourceMode === 'upload'"
-          id="cancel-upload"
-          type="button"
-          @click="cancelUpload"
-        >
-          取消上传
-        </button>
       </div>
+
       <div class="submit-bar row wrap">
-        <div class="submit-summary">
+        <div class="submit-summary tabular">
           {{
             s.sourceMode === "upload"
-              ? `${s.files.length} 个文件`
-              : `已选 ${s.sources.length} 项`
+              ? t("create.filesCount", { count: s.files.length })
+              : t("create.selectedItems", { count: s.sources.length })
           }}
+          <span v-if="selModel"> · {{ selModel.target.name }}</span>
         </div>
+        <button
+          v-if="s.stage === 'previewing'"
+          id="cancel-preview"
+          type="button"
+          @click="edit"
+        >
+          {{ t("create.cancelPreview") }}
+        </button>
         <button
           id="submit-job"
           type="submit"
@@ -730,21 +981,14 @@ defineExpose({ chooseFile });
           :disabled="locked"
           :aria-busy="locked || undefined"
         >
-          {{
+          <span>{{
             s.stage === "previewing"
-              ? "正在预览…"
+              ? t("create.previewing")
               : s.stage === "submitting"
-                ? "正在提交…"
-                : "开始翻译"
-          }}
-        </button>
-        <button
-          v-if="s.stage === 'previewing'"
-          id="cancel-preview"
-          type="button"
-          @click="edit"
-        >
-          取消预览
+                ? t("create.submitting")
+                : t("create.submit")
+          }}</span>
+          <AppIcon v-if="!locked" name="arrow-right" :size="16" />
         </button>
       </div>
     </form>
@@ -757,10 +1001,11 @@ defineExpose({ chooseFile });
       @select="s.sources = $event"
       @save="s.save = $event"
     />
+
     <AppDialog
       id="submission-dialog"
       :open="s.stage === 'confirming'"
-      title="确认翻译任务"
+      :title="t('create.confirmTitle')"
       @update:open="(v) => !v && edit()"
     >
       <p id="submission-summary">{{ summary }}</p>
@@ -778,29 +1023,33 @@ defineExpose({ chooseFile });
           }}</strong>
           <span class="muted">{{
             f.skip_reason
-              ? `跳过：${f.skip_reason}`
-              : `${f.overwrite ? "覆盖原文件" : "保存副本"} → ${f.save_storage ? pathLabel(f.save_storage, f.save_path) : `完成后下载 / ${f.save_path}`}`
+              ? t("create.confirmSkip", { reason: f.skip_reason })
+              : `${f.overwrite ? t("create.confirmOverwriteLabel") : t("create.confirmCopyLabel")} → ${f.save_storage ? pathLabel(f.save_storage, f.save_path) : t("create.confirmDownloadPrefix", { path: f.save_path })}`
           }}</span>
         </div>
       </div>
-      <label v-if="overwrite" class="row check-setting"
-        ><input
+      <label v-if="overwrite" class="row check-setting">
+        <input
           id="confirm-overwrite"
           v-model="s.acknowledged"
           type="checkbox"
-        />我确认覆盖以上文件，原内容将被替换</label
-      >
+        />
+        <span>{{ t("create.confirmAck") }}</span>
+      </label>
       <template #footer>
-        <button @click="edit">返回修改</button>
+        <button type="button" @click="edit">
+          {{ t("create.backToEdit") }}
+        </button>
         <button
           id="confirm-submit"
+          type="button"
           class="primary"
           :disabled="
             !s.preview?.eligible_count || (overwrite && !s.acknowledged)
           "
           @click="submit"
         >
-          确认加入队列
+          {{ t("create.confirmSubmit") }}
         </button>
       </template>
     </AppDialog>

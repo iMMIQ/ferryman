@@ -22,8 +22,8 @@ try {
     },
   );
   const checkedIn = "web/src/lib/generated";
-  const expected = (await readdir(output)).sort();
-  const actual = (await readdir(checkedIn)).sort();
+  const expected = (await readdir(output)).toSorted();
+  const actual = (await readdir(checkedIn)).toSorted();
   const differences = [];
   for (const file of new Set([...expected, ...actual])) {
     if (

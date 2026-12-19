@@ -75,11 +75,12 @@ export function uploadForm(
     onXhr?.(xhr);
     xhr.open("POST", path);
     xhr.timeout = 1800000;
-    xhr.upload.onprogress = (e) =>
+    xhr.upload.addEventListener("progress", (e) =>
       onProgress(
         e.lengthComputable ? Math.round((e.loaded / e.total) * 100) : null,
-      );
-    xhr.onload = () => {
+      ),
+    );
+    xhr.addEventListener("load", () => {
       onXhr?.(undefined);
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
@@ -103,11 +104,16 @@ export function uploadForm(
         msg = JSON.parse(xhr.responseText).error || msg;
       } catch {}
       reject(new Error(msg));
-    };
-    xhr.onerror = () => reject(new Error("上传连接中断，请重试。"));
-    xhr.ontimeout = () => reject(new Error("上传超时，请重试。"));
-    xhr.onabort = () =>
-      reject(new Error("已取消上传；已经加入队列的任务不会取消。"));
+    });
+    xhr.addEventListener("error", () =>
+      reject(new Error("上传连接中断，请重试。")),
+    );
+    xhr.addEventListener("timeout", () =>
+      reject(new Error("上传超时，请重试。")),
+    );
+    xhr.addEventListener("abort", () =>
+      reject(new Error("已取消上传；已经加入队列的任务不会取消。")),
+    );
     xhr.send(form);
   });
 }

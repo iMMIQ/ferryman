@@ -1,0 +1,40 @@
+name: Bug Report
+description: Report a reproducible bug in Ferryman CLI, Web, or document translation
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - ferryman-web (Web UI / API / SQLite queue)
+        - ferryman-cli (CLI binary)
+        - ferryman-core (Document parser / writer / translation engine)
+        - Docker / Lazycat packaging
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Input format / command or API call
+        2. Model / adapter settings
+        3. Observed error or output
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: |
+        - Ferryman version / commit:
+        - OS / architecture:
+        - Deployment mode (CLI / Standalone Docker / Lazycat):

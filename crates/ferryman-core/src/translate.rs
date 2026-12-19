@@ -1,9 +1,9 @@
 //! Unified OpenAI-compatible translation client, prompt adapters, and retry/split recovery.
 
-use crate::model_api::{acquire_limit, chat_url, ModelTarget, PromptAdapter};
-use anyhow::{anyhow, Result};
+use crate::model_api::{ModelTarget, PromptAdapter, acquire_limit, chat_url};
+use anyhow::{Result, anyhow};
 use reqwest::StatusCode;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -145,7 +145,7 @@ impl ChatClient<'_> {
                 return ChatAttempt::Retry(
                     format!("parse json: {e} | {}", truncate(&text, 200)),
                     None,
-                )
+                );
             }
         };
         let Some(choice) = v["choices"].as_array().and_then(|a| a.first()) else {
@@ -449,7 +449,7 @@ mod tests {
 
     #[tokio::test]
     async fn single_and_batch_recover_from_overflow_by_splitting() {
-        use axum::{routing::post, Json, Router};
+        use axum::{Json, Router, routing::post};
         let app = Router::new().route(
             "/v1/chat/completions",
             post(|Json(body): Json<Value>| async move {

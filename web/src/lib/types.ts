@@ -4,6 +4,7 @@ export type { StorageKind as Storage } from "./generated/StorageKind";
 export type { OutputMode as Mode } from "./generated/OutputMode";
 export type { JobRecord as Job } from "./generated/JobRecord";
 export type { JobListResponse as JobPage } from "./generated/JobListResponse";
+export type { JobPhaseCounts as PhaseCounts } from "./generated/JobPhaseCounts";
 export type { SourceSelection as Source } from "./generated/SourceSelection";
 export type { DocumentEntry as Entry } from "./generated/DocumentEntry";
 export type { DocumentListing as Listing } from "./generated/DocumentListing";

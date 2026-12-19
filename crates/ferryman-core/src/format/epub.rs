@@ -2,10 +2,10 @@
 
 use crate::archive::ZipDoc;
 use crate::format::{
-    apply_edits, distribute_graphemes, xml_escape, Document, OutputMode, Segment, SegmentId,
+    Document, OutputMode, Segment, SegmentId, apply_edits, distribute_graphemes, xml_escape,
 };
-use anyhow::{anyhow, ensure, Context, Result};
-use lol_html::{element, end_tag, text, HtmlRewriter, Settings};
+use anyhow::{Context, Result, anyhow, ensure};
+use lol_html::{HtmlRewriter, Settings, element, end_tag, text};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -100,10 +100,10 @@ impl Document for EpubDoc {
         for (fi, file) in self.files.iter().enumerate() {
             let src = String::from_utf8_lossy(&self.zip.entries[file.entry_idx].data).into_owned();
             let mut edits = Vec::new();
-            if mode == OutputMode::Bilingual {
-                if let Some(p) = file.head_end {
-                    edits.push((p..p, STYLE_HTML.into()));
-                }
+            if mode == OutputMode::Bilingual
+                && let Some(p) = file.head_end
+            {
+                edits.push((p..p, STYLE_HTML.into()));
             }
             for (bi, b) in file.blocks.iter().enumerate().filter(|(_, b)| b.leaf) {
                 let Some(&tr) = per_file[fi].get(&bi) else {
@@ -184,11 +184,12 @@ fn extract_html(html: &str) -> Result<(Option<usize>, Vec<Block>)> {
             let sb = s2.clone();
             let _ = el.on_end_tag(end_tag!(move |end| {
                 let mut s = sb.borrow_mut();
-                if let Some((id, nested)) = s.stack.pop() {
-                    if !nested && !s.blocks[id].text.trim().is_empty() {
-                        s.blocks[id].leaf = true;
-                        s.blocks[id].end = Some(end.source_location().bytes().end);
-                    }
+                if let Some((id, nested)) = s.stack.pop()
+                    && !nested
+                    && !s.blocks[id].text.trim().is_empty()
+                {
+                    s.blocks[id].leaf = true;
+                    s.blocks[id].end = Some(end.source_location().bytes().end);
                 }
                 Ok(())
             }));
@@ -196,10 +197,10 @@ fn extract_html(html: &str) -> Result<(Option<usize>, Vec<Block>)> {
         }),
         element!("br", move |_| {
             let mut s = s3.borrow_mut();
-            if s.sup == 0 {
-                if let Some(&(id, _)) = s.stack.last() {
-                    s.blocks[id].text.push('\n');
-                }
+            if s.sup == 0
+                && let Some(&(id, _)) = s.stack.last()
+            {
+                s.blocks[id].text.push('\n');
             }
             Ok(())
         }),
@@ -314,7 +315,7 @@ fn join_opf_path(dir: &str, href: &str) -> String {
 mod tests {
     use super::*;
     use std::io::Write;
-    use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
     #[test]
     fn epub_bilingual_and_replace_preserve_markup_and_mimetype() {

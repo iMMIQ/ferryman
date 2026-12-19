@@ -1,6 +1,6 @@
 //! PDF font discovery, Unicode bidi/script shaping, and UAX #14 line wrapping.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use krilla::text::{Font as KrillaFont, GlyphId, KrillaGlyph};
 use std::fs;
 use std::ops::Range;
@@ -234,7 +234,10 @@ impl Fonts {
                             .find(|&e| e > start)
                             .unwrap_or(part.len());
                         if info.glyph_id == 0 && !part[start..end].chars().all(ignorable) {
-                            bail!("PDF font lacks a shaped glyph for {:?}; set FERRYMAN_PDF_FALLBACK_FONTS", &part[start..end]);
+                            bail!(
+                                "PDF font lacks a shaped glyph for {:?}; set FERRYMAN_PDF_FALLBACK_FONTS",
+                                &part[start..end]
+                            );
                         }
                         let adv = pos.x_advance as f32 / upem;
                         width += adv as f64;

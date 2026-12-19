@@ -1,9 +1,12 @@
 import { reactive, onMounted, onUnmounted } from "vue";
 import { api, isCancelled } from "../lib/api";
 import { errorText, phase, terminal } from "../lib/format";
-import type { Job, JobPage, Phase } from "../lib/types";
+import { t } from "./useI18n";
+import { useToast } from "./useToast";
+import type { Job, JobPage, Phase, PhaseCounts } from "../lib/types";
 
 export function useJobs() {
+  const toast = useToast();
   const state = reactive({
     jobs: [] as Job[],
     activeJobs: [] as Job[],
@@ -12,7 +15,10 @@ export function useJobs() {
     loading: false,
     error: "",
     total: 0,
+    counts: null as PhaseCounts | null,
     phase: "all" as Phase,
+    search: "",
+    sseState: "connecting" as "connecting" | "live" | "polling",
     cursors: [null] as (string | null)[],
     next: null as string | null,
     get active() {
@@ -26,6 +32,7 @@ export function useJobs() {
   let sse: EventSource | null = null;
   let sseLive = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
 
   const mergeLive = (items: Job[]) => {
@@ -34,6 +41,37 @@ export function useJobs() {
   };
   const remember = (items: Job[]) =>
     items.forEach((j) => (state.byId[j.id] = j));
+
+  function notifyTransition(prev: Job | undefined, next: Job) {
+    if (!prev || terminal(prev) || !terminal(next)) return;
+    const p = phase(next);
+    let msg = "";
+    if (p === "completed") {
+      msg = t("jobs.toastCompleted", { name: next.filename });
+      toast.success(msg);
+    } else if (p === "partial") {
+      msg = t("jobs.toastPartial", {
+        name: next.filename,
+        failed: next.failed_segments,
+      });
+      toast.info(msg);
+    } else if (p === "failed") {
+      msg = t("jobs.toastFailed", { name: next.filename });
+      toast.error(msg);
+    }
+    if (
+      msg &&
+      typeof document !== "undefined" &&
+      document.hidden &&
+      typeof Notification !== "undefined" &&
+      Notification.permission === "granted"
+    ) {
+      try {
+        const notice = new Notification("Ferryman", { body: msg });
+        notice.addEventListener("click", () => window.focus(), { once: true });
+      } catch {}
+    }
+  }
 
   async function req<T>(key: string, url: string): Promise<T | undefined> {
     ctrls[key]?.abort();
@@ -51,6 +89,8 @@ export function useJobs() {
     state.loading = true;
     const q = new URLSearchParams();
     if (state.phase !== "all") q.set("phase", state.phase);
+    const trimmed = state.search.trim();
+    if (trimmed) q.set("q", trimmed);
     const cur = state.cursors.at(-1);
     if (cur) q.set("cursor", cur);
     const page = await req<JobPage>("list", `/api/jobs?${q}`);
@@ -60,8 +100,10 @@ export function useJobs() {
       state.cursors.pop();
       return void fetchList();
     }
+    for (const j of page.jobs) notifyTransition(state.byId[j.id], j);
     state.jobs = mergeLive(page.jobs);
     state.total = page.total;
+    state.counts = page.counts ?? null;
     state.next = page.next_cursor;
     state.loaded = true;
     state.error = "";
@@ -108,6 +150,13 @@ export function useJobs() {
     schedulePoll();
   }
 
+  function setSearch(value: string) {
+    state.search = value;
+    state.cursors = [null];
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => void fetchList(), 200);
+  }
+
   async function act(id: string, action: "retry" | "cancel" | "delete") {
     if (state.pending[id]) return false;
     state.pending[id] = true;
@@ -116,7 +165,14 @@ export function useJobs() {
       await api(`/api/jobs/${id}${action === "delete" ? "" : `/${action}`}`, {
         method: action === "delete" ? "DELETE" : "POST",
       });
-      if (action === "delete") delete state.byId[id];
+      if (action === "delete") {
+        delete state.byId[id];
+        toast.info(t("jobs.toastDeleted"));
+      } else if (action === "retry") {
+        toast.info(t("jobs.toastRetried"));
+      } else if (action === "cancel") {
+        toast.info(t("jobs.toastCancelled"));
+      }
       await refresh();
       return true;
     } catch (e) {
@@ -131,11 +187,20 @@ export function useJobs() {
   onMounted(() => {
     void refresh();
     document.addEventListener("visibilitychange", onVis);
-    if (typeof EventSource === "undefined") return;
+    if (typeof EventSource === "undefined") {
+      state.sseState = "polling";
+      return;
+    }
     try {
       sse = new EventSource("/api/jobs/events");
-      sse.onopen = () => (sseLive = true);
-      sse.onerror = () => (sseLive = false);
+      sse.addEventListener("open", () => {
+        sseLive = true;
+        state.sseState = "live";
+      });
+      sse.addEventListener("error", () => {
+        sseLive = false;
+        state.sseState = "polling";
+      });
       sse.addEventListener("resync", () => void refresh());
       sse.addEventListener("job", (m) => {
         try {
@@ -146,6 +211,7 @@ export function useJobs() {
           }
           const job: Job = ev.job;
           const prev = state.byId[job.id];
+          notifyTransition(prev, job);
           remember([job]);
           state.activeJobs = terminal(job)
             ? state.activeJobs.filter((x) => x.id !== job.id)
@@ -158,12 +224,14 @@ export function useJobs() {
       });
     } catch {
       sseLive = false;
+      state.sseState = "polling";
     }
   });
 
   onUnmounted(() => {
     disposed = true;
     if (timer) clearTimeout(timer);
+    if (searchTimer) clearTimeout(searchTimer);
     document.removeEventListener("visibilitychange", onVis);
     Object.values(ctrls).forEach((c) => c?.abort());
     sse?.close();
@@ -172,8 +240,10 @@ export function useJobs() {
   return {
     state,
     refresh,
+    setSearch,
     first: async () => {
       state.phase = "all";
+      state.search = "";
       state.cursors = [null];
       await refresh();
     },

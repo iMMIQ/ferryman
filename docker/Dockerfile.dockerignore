@@ -7,8 +7,8 @@
 !.cargo/config.toml
 !Cargo.toml
 !Cargo.lock
-!src/
-!src/**
+!crates/
+!crates/**
 !package.json
 !bun.lock
 !bunfig.toml

@@ -154,7 +154,7 @@ test("built frontend uses real Rust config, storage, preview and job lifecycle A
     );
     await page.getByRole("button", { name: "保存 API", exact: true }).click();
     await expect(page.locator("#custom-api-form")).toHaveCount(0);
-    await page.keyboard.press("Escape");
+    await page.locator('button[data-workspace="create"]').click();
 
     const modelText = await (await fetch(`${origin}/api/models`)).text();
     assert(!modelText.includes("smoke-private-key"));

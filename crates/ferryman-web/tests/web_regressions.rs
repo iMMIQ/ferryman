@@ -27,7 +27,7 @@ impl std::ops::DerefMut for ProcessGuard {
 
 #[tokio::test]
 async fn web_translates_with_external_models_and_official_prompt_adapters() {
-    use axum::{routing::post, Json, Router};
+    use axum::{Json, Router, routing::post};
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().join("web");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -104,7 +104,9 @@ async fn web_translates_with_external_models_and_official_prompt_adapters() {
             ("mode", "replace"),
             ("batch_size", "1"),
         ] {
-            body.push_str(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"));
+            body.push_str(&format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            ));
         }
         body.push_str(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"regression.txt\"\r\nContent-Type: text/plain\r\n\r\nFirst paragraph.\nSecond paragraph.\n\r\n--{boundary}--\r\n"));
         let response = client

@@ -2,8 +2,11 @@
 import { reactive, ref, computed, watch } from "vue";
 import type { Source, Storage, Entry, Listing } from "../lib/types";
 import { api, json, isCancelled } from "../lib/api";
-import { storageNames, pathLabel, bytes, errorText } from "../lib/format";
+import { storageKeys, storageLabel, bytes, errorText } from "../lib/format";
+import { t } from "../composables/useI18n";
 import AppDialog from "./ui/AppDialog.vue";
+import AppIcon from "./ui/AppIcon.vue";
+import FormatBadge from "./ui/FormatBadge.vue";
 
 const props = defineProps<{
   open: boolean;
@@ -16,11 +19,15 @@ const emit = defineEmits<{
   select: [v: Source[]];
   save: [v: Source];
 }>();
-const kindOpts = [
-  ["all", "全部"],
-  ["directory", "目录"],
-  ["file", "文件"],
-] as const;
+
+const kindOpts = computed(
+  () =>
+    [
+      ["all", t("folder.kindAll")],
+      ["directory", t("folder.kindDir")],
+      ["file", t("folder.kindFile")],
+    ] as const,
+);
 
 const s = reactive({
   storage: "documents" as Storage,
@@ -80,12 +87,28 @@ watch(
   },
 );
 
+const breadcrumbs = computed(() => {
+  const clean = s.path.replace(/^\/+|\/+$/g, "");
+  const parts = clean ? clean.split("/") : [];
+  const crumbs: { label: string; path: string }[] = [
+    { label: storageLabel(s.storage), path: "" },
+  ];
+  let acc = "";
+  for (const part of parts) {
+    acc = acc ? `${acc}/${part}` : part;
+    crumbs.push({ label: part, path: acc });
+  }
+  return crumbs;
+});
+
 const rows = computed(() => {
   const list =
     props.purpose === "source"
       ? [
           {
-            name: `当前目录 · ${s.path.split("/").at(-1) || "根目录"}`,
+            name: t("folder.currentDir", {
+              name: s.path.split("/").at(-1) || t("storage.root"),
+            }),
             path: s.path,
             kind: "directory" as const,
             size: null,
@@ -126,10 +149,10 @@ function confirm() {
 }
 async function create() {
   if (s.creating || s.loading) return;
-  const t = name.value.trim();
-  if (!t || /[\\/]/.test(name.value) || [".", ".."].includes(t))
-    return void (s.error = "请输入有效的文件夹名称");
-  const path = s.path ? `${s.path}/${t}` : t;
+  const trimmed = name.value.trim();
+  if (!trimmed || /[\\/]/.test(name.value) || [".", ".."].includes(trimmed))
+    return void (s.error = t("folder.invalidName"));
+  const path = s.path ? `${s.path}/${trimmed}` : trimmed;
   s.creating = true;
   s.error = "";
   try {
@@ -148,7 +171,9 @@ async function create() {
   <AppDialog
     id="folder-dialog"
     :open="open"
-    :title="purpose === 'source' ? '选择文件或目录' : '选择保存目录'"
+    :title="
+      purpose === 'source' ? t('folder.titleSource') : t('folder.titleSave')
+    "
     :busy="s.creating"
     @update:open="$emit('update:open', $event)"
   >
@@ -156,54 +181,100 @@ async function create() {
       id="folder-storage"
       class="filter-bar"
       role="group"
-      aria-label="存储位置"
+      :aria-label="t('folder.storageLabel')"
     >
       <button
-        v-for="(label, key) in storageNames"
+        v-for="key in storageKeys"
         :key="key"
+        type="button"
         :data-folder-storage="key"
         :aria-pressed="s.storage === key"
         :disabled="s.creating"
         @click="nav(key, s.paths[key])"
       >
-        {{ label }}
+        {{ storageLabel(key) }}
       </button>
     </div>
-    <div class="row">
+
+    <div class="folder-nav">
       <button
         id="folder-up"
-        aria-label="上一级"
+        type="button"
+        class="icon-btn"
+        :aria-label="t('folder.up')"
         :disabled="s.loading || s.creating || s.parent == null"
         @click="nav(s.storage, s.parent || '')"
       >
-        ↑
+        <AppIcon name="arrow-up" :size="16" />
       </button>
-      <strong
+
+      <nav
         id="folder-current-path"
-        style="flex: 1; min-width: 0; overflow-wrap: anywhere"
-        >{{ s.loading ? "正在读取…" : pathLabel(s.storage, s.path) }}</strong
+        class="breadcrumbs"
+        :aria-label="t('folder.storageLabel')"
       >
+        <template v-if="s.loading">
+          <span class="muted">{{ t("folder.loading") }}</span>
+        </template>
+        <template v-else>
+          <template v-for="(crumb, idx) in breadcrumbs" :key="crumb.path">
+            <span v-if="idx > 0" class="crumb-sep" aria-hidden="true">
+              <AppIcon name="chevron-right" :size="14" />
+            </span>
+            <button
+              type="button"
+              class="crumb-btn"
+              :disabled="s.creating || idx === breadcrumbs.length - 1"
+              @click="nav(s.storage, crumb.path)"
+            >
+              {{ crumb.label }}
+            </button>
+          </template>
+        </template>
+      </nav>
+
       <button
         v-if="purpose === 'save'"
         id="show-new-folder"
+        type="button"
+        class="btn-sm"
         :disabled="s.loading || s.creating || !!s.error"
         @click="newFolder = true"
       >
-        新建文件夹
+        <AppIcon name="folder-plus" :size="15" />
+        {{ t("folder.newFolder") }}
       </button>
     </div>
-    <div class="folder-filters row">
-      <input
-        id="folder-search-input"
-        v-model="search"
-        type="search"
-        placeholder="过滤当前目录"
-        aria-label="过滤当前目录"
-      />
-      <div class="filter-bar" role="group" aria-label="内容类型">
+
+    <div class="folder-filters">
+      <div class="search-field">
+        <AppIcon name="search" :size="15" class="search-icon" />
+        <input
+          id="folder-search-input"
+          v-model="search"
+          type="search"
+          :placeholder="t('folder.searchPlaceholder')"
+          :aria-label="t('folder.searchLabel')"
+        />
+        <button
+          v-if="search"
+          type="button"
+          class="ghost icon-btn search-clear"
+          :aria-label="t('jobs.clearSearch')"
+          @click="search = ''"
+        >
+          <AppIcon name="close" :size="14" />
+        </button>
+      </div>
+      <div
+        class="folder-kind-bar"
+        role="group"
+        :aria-label="t('folder.kindLabel')"
+      >
         <button
           v-for="[v, l] in kindOpts"
           :key="v"
+          type="button"
           :aria-pressed="kind === v"
           @click="kind = v"
         >
@@ -211,6 +282,7 @@ async function create() {
         </button>
       </div>
     </div>
+
     <form
       v-if="newFolder"
       id="new-folder-form"
@@ -220,46 +292,86 @@ async function create() {
       <input
         id="new-folder-name"
         v-model="name"
-        aria-label="文件夹名称"
+        :aria-label="t('folder.folderNameLabel')"
+        :placeholder="t('folder.folderNamePlaceholder')"
         maxlength="80"
         required
         :disabled="s.creating"
       />
-      <button type="submit" class="primary" :disabled="s.creating">创建</button>
+      <button type="submit" class="primary" :disabled="s.creating">
+        {{ t("folder.create") }}
+      </button>
       <button type="button" :disabled="s.creating" @click="newFolder = false">
-        取消
+        {{ t("folder.cancel") }}
       </button>
     </form>
+
     <div v-if="s.error" class="notice error" role="alert">
-      <span>{{ s.error }}</span
-      ><button @click="load(s.storage, s.paths[s.storage])">重试</button>
+      <AppIcon name="alert" :size="16" />
+      <span>{{ s.error }}</span>
+      <button
+        type="button"
+        class="btn-sm"
+        @click="load(s.storage, s.paths[s.storage])"
+      >
+        {{ t("folder.retry") }}
+      </button>
     </div>
-    <p v-if="s.loading" role="status">正在读取…</p>
+
+    <div
+      v-if="s.loading"
+      class="skeleton-list"
+      role="status"
+      :aria-label="t('folder.loading')"
+    >
+      <div v-for="i in 4" :key="i" class="skeleton" style="height: 36px" />
+    </div>
+
     <ul
-      v-else-if="!s.error"
+      v-else-if="!s.error && rows.length"
       id="folder-list"
       class="folder-list"
-      aria-label="文件与目录"
+      :aria-label="t('folder.listLabel')"
     >
       <li
         v-for="e in rows"
         :key="`${s.storage}:${e.path}`"
         class="folder-row row"
-        :class="{ selected: selected(e.path) }"
+        :class="{
+          selected: selected(e.path),
+          unsupported: e.kind === 'file' && !e.supported,
+        }"
       >
         <button
           v-if="purpose === 'source'"
+          type="button"
           class="folder-checkbox"
           :data-entry-select="e.path"
-          :aria-label="`${selected(e.path) ? '取消选择' : '选择'} ${e.name}`"
+          :aria-label="
+            selected(e.path)
+              ? t('folder.deselectAria', { name: e.name })
+              : t('folder.selectAria', { name: e.name })
+          "
           :aria-pressed="selected(e.path)"
           :disabled="e.kind === 'file' && !e.supported"
           @click="toggle(e)"
         >
-          {{ selected(e.path) ? "✓" : "" }}
+          <span class="folder-checkbox-box" aria-hidden="true">
+            <AppIcon v-if="selected(e.path)" name="check" :size="13" />
+          </span>
         </button>
-        <span aria-hidden="true">{{ e.kind === "directory" ? "▰" : "▤" }}</span>
+
+        <span
+          v-if="e.kind === 'directory'"
+          class="folder-icon"
+          aria-hidden="true"
+        >
+          <AppIcon name="folder" :size="18" />
+        </span>
+        <FormatBadge v-else :filename="e.name" />
+
         <button
+          type="button"
           class="folder-row-main plain"
           :disabled="e.kind === 'file' && !e.supported"
           @click="
@@ -269,36 +381,50 @@ async function create() {
           "
         >
           <strong>{{ e.name }}</strong>
-          <span class="muted">{{
+          <span class="muted tabular">{{
             e.kind === "directory"
               ? e.path === s.path
-                ? "选择整个目录"
-                : "打开目录"
+                ? t("folder.selectWholeDir")
+                : t("folder.openDir")
               : e.supported
                 ? bytes(e.size)
-                : "不支持"
+                : t("folder.unsupported")
           }}</span>
         </button>
       </li>
     </ul>
+
     <div v-if="!s.loading && !s.error && !rows.length" class="empty-state card">
-      <strong>没有匹配项</strong>
-      <p class="muted">尝试其他目录或清除筛选条件。</p>
+      <div class="empty-icon"><AppIcon name="folder" :size="22" /></div>
+      <strong>{{ t("folder.emptyTitle") }}</strong>
+      <p class="muted">{{ t("folder.emptyDesc") }}</p>
     </div>
+
     <template #footer>
       <div v-if="purpose === 'source'" class="row" style="margin-right: auto">
-        <span>已选 {{ draft.length }} 项</span
-        ><button class="ghost" @click="draft = []">清空</button>
+        <span class="tabular">{{
+          t("create.selectedItems", { count: draft.length })
+        }}</span>
+        <button
+          v-if="draft.length"
+          type="button"
+          class="ghost btn-sm"
+          @click="draft = []"
+        >
+          {{ t("folder.clear") }}
+        </button>
       </div>
       <button
         id="cancel-folder-dialog"
+        type="button"
         :disabled="s.creating"
         @click="$emit('update:open', false)"
       >
-        取消
+        {{ t("folder.cancel") }}
       </button>
       <button
         id="select-current-folder"
+        type="button"
         class="primary"
         :disabled="
           s.loading ||
@@ -308,7 +434,11 @@ async function create() {
         "
         @click="confirm"
       >
-        {{ purpose === "source" ? "确认选择" : "保存到此目录" }}
+        {{
+          purpose === "source"
+            ? t("folder.confirmSource")
+            : t("folder.confirmSave")
+        }}
       </button>
     </template>
   </AppDialog>

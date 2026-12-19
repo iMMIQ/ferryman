@@ -22,11 +22,14 @@ services:
       FERRYMAN_ALLOW_LOCAL_USER: "true"
       RUST_LOG: info
     volumes:
+      # The container runs as non-root user `ferryman` (UID/GID 10001).
+      # Ensure host bind-mount directories are writable by UID 10001, or
+      # override with `user: "<uid>:<gid>"` to match your host user.
       - ${FERRYMAN_DATA_DIR:-./data}:/data
       - ${FERRYMAN_DOCS_DIR:-./documents}:/documents
       - ${FERRYMAN_REMOTEFS_DIR:-./remotefs}:/remotefs
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/config"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
       interval: 30s
       timeout: 5s
       start_period: 10s

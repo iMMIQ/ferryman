@@ -2,9 +2,9 @@
 
 use crate::archive::ZipDoc;
 use crate::format::{
-    apply_edits, distribute_graphemes, xml_escape, Document, OutputMode, Segment, SegmentId,
+    Document, OutputMode, Segment, SegmentId, apply_edits, distribute_graphemes, xml_escape,
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;

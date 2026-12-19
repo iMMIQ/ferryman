@@ -1,0 +1,15 @@
+# Optional local Git hooks via Lefthook (https://github.com/evilmartians/lefthook).
+# Enable with: lefthook install
+
+pre-commit:
+  parallel: true
+  commands:
+    rust-fmt:
+      glob: "*.rs"
+      run: cargo fmt --all -- --check
+    frontend-lint:
+      glob: "*.{ts,tsx,js,mjs,cjs,vue}"
+      run: bun run lint
+    frontend-format:
+      glob: "*.{ts,tsx,js,mjs,cjs,vue,css,html,json}"
+      run: bun run format:check

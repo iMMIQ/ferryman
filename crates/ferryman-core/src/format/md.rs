@@ -1,6 +1,6 @@
 //! CommonMark backend with source-range edits protecting code, URLs, and frontmatter.
 
-use crate::format::{apply_edits, Document, OutputMode, Segment, SegmentId, Strategy};
+use crate::format::{Document, OutputMode, Segment, SegmentId, Strategy, apply_edits};
 use anyhow::{Context, Result};
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::collections::HashMap;
@@ -87,17 +87,16 @@ impl MdDoc {
                         opaque -= 1;
                     }
                     depth -= 1;
-                    if depth == 0 {
-                        if let Some((mut r, start, footnote)) = block.take() {
-                            r.end =
-                                r.start + source[r.clone()].trim_end_matches(['\r', '\n']).len();
-                            if spans.len() > start {
-                                blocks.push(Block {
-                                    footnote,
-                                    range: r,
-                                    spans: start..spans.len(),
-                                });
-                            }
+                    if depth == 0
+                        && let Some((mut r, start, footnote)) = block.take()
+                    {
+                        r.end = r.start + source[r.clone()].trim_end_matches(['\r', '\n']).len();
+                        if spans.len() > start {
+                            blocks.push(Block {
+                                footnote,
+                                range: r,
+                                spans: start..spans.len(),
+                            });
                         }
                     }
                 }
@@ -206,9 +205,10 @@ mod tests {
         let src = "---\ntitle: Keep\n---\n\nHello **world**[^n].\n\n```rs\nlet x = 1;\n```\n\n[^n]: Note text.\n";
         let doc = MdDoc::parse(src.into());
         let segs = doc.segments();
-        assert!(segs
-            .iter()
-            .all(|s| !s.text.contains("Keep") && !s.text.contains("let x")));
+        assert!(
+            segs.iter()
+                .all(|s| !s.text.contains("Keep") && !s.text.contains("let x"))
+        );
         let tr: HashMap<_, _> = segs
             .iter()
             .map(|s| (s.id, format!("T:{}", s.text)))

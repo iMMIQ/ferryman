@@ -13,10 +13,11 @@ No local GPU or embedded inference runtime is required.
 
 ### 1. Standalone Docker (Recommended for Self-Hosting)
 
-The standalone image ([`docker/Dockerfile`](../docker/Dockerfile), target `web`) builds `ferryman-web` with `--no-default-features` (no Lazycat discovery or ticket middleware) and installs `ca-certificates`, `curl`, `fonts-noto-cjk`, `fonts-noto-core`, and `fonts-dejavu-core`.
+The standalone image ([`docker/Dockerfile`](../docker/Dockerfile), target `web`) builds `ferryman-web` with `--no-default-features` (no Lazycat discovery or ticket middleware), installs `ca-certificates`, `curl`, `fonts-noto-cjk`, `fonts-noto-core`, and `fonts-dejavu-core`, includes a `/healthz` `HEALTHCHECK`, and runs as the non-root `ferryman` user (UID/GID `10001`).
 
 ```bash
 cp .env.example .env
+mkdir -p data documents remotefs && chown 10001:10001 data documents remotefs
 docker compose -f docker-compose.standalone.yml up -d --build
 ```
 
@@ -98,6 +99,7 @@ Every API request requires a resolved user identity:
 | `FERRYMAN_PDF_FONT` | *(auto-discovered)* | Path to primary CJK OpenType font (`.ttc`/`.otf`/`.ttf`) for PDF rendering. |
 | `FERRYMAN_PDF_FALLBACK_FONTS` | *(auto-discovered)* | OS path-list (colon-separated on Linux) of additional fallback fonts for PDF rendering. |
 | `FERRYMAN_PDF_DEBUG` | *(unset)* | Enables verbose PDF extraction debug logging when set. |
+| `FERRYMAN_LOG_FORMAT` | *(human-readable)* | Set to `json` for structured JSON log output suitable for container log collectors. |
 | `RUST_LOG` | `info` | Standard `tracing` log filter (e.g., `info`, `ferryman_web=debug`). |
 
 ---

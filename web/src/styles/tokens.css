@@ -1,0 +1,97 @@
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f5f7f6;
+  --sidebar-bg: #fafbfa;
+  --sf: #ffffff;
+  --sf-hover: #f9fbfa;
+  --soft: #edf2ef;
+  --soft-hover: #e2eae5;
+  --ink: #14211c;
+  --ink-2: #354740;
+  --muted: #5d6e66;
+  --line: #dde5e0;
+  --line2: #becbc4;
+  --ac: #166a4f;
+  --ac-hover: #10543e;
+  --ac-ink: #ffffff;
+  --ac-bg: #e5f4ec;
+  --ac-bd: #aad2be;
+  --gold: #a9771e;
+  --gold-bg: #fcf4e3;
+  --warn: #9a5b08;
+  --warn-bg: #fef3dc;
+  --warn-bd: #ebd09b;
+  --err: #b23232;
+  --err-bg: #fdf0ef;
+  --err-bd: #e8b8b5;
+  --focus: rgba(22, 106, 79, 0.35);
+  --backdrop: rgba(15, 27, 22, 0.48);
+  --shadow-xs: 0 1px 2px rgba(18, 34, 28, 0.05);
+  --shadow-sm: 0 2px 8px rgba(18, 34, 28, 0.06);
+  --shadow-md: 0 8px 24px rgba(18, 34, 28, 0.09);
+  --shadow-lg: 0 20px 56px rgba(15, 27, 22, 0.22);
+  --glass: rgba(255, 255, 255, 0.86);
+
+  --fmt-epub-bg: #e5f4ec;
+  --fmt-epub-ink: #136047;
+  --fmt-pdf-bg: #fdeceb;
+  --fmt-pdf-ink: #a9322c;
+  --fmt-docx-bg: #e9effd;
+  --fmt-docx-ink: #2751a8;
+  --fmt-sub-bg: #fef3dc;
+  --fmt-sub-ink: #945808;
+  --fmt-text-bg: #edf1ef;
+  --fmt-text-ink: #465750;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0f1513;
+  --sidebar-bg: #131b18;
+  --sf: #17211d;
+  --sf-hover: #1d2924;
+  --soft: #1f2d28;
+  --soft-hover: #283832;
+  --ink: #eaf2ee;
+  --ink-2: #c5d4cd;
+  --muted: #8fa399;
+  --line: #25342e;
+  --line2: #364a42;
+  --ac: #3fb885;
+  --ac-hover: #52c996;
+  --ac-ink: #0a1f17;
+  --ac-bg: rgba(63, 184, 133, 0.14);
+  --ac-bd: rgba(63, 184, 133, 0.36);
+  --gold: #e0b45c;
+  --gold-bg: rgba(224, 180, 92, 0.15);
+  --warn: #ebb050;
+  --warn-bg: rgba(235, 176, 80, 0.14);
+  --warn-bd: rgba(235, 176, 80, 0.34);
+  --err: #f07b77;
+  --err-bg: rgba(240, 123, 119, 0.14);
+  --err-bd: rgba(240, 123, 119, 0.34);
+  --focus: rgba(63, 184, 133, 0.45);
+  --backdrop: rgba(4, 9, 7, 0.68);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.32);
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.42);
+  --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.6);
+  --glass: rgba(23, 33, 29, 0.88);
+
+  --fmt-epub-bg: rgba(63, 184, 133, 0.16);
+  --fmt-epub-ink: #6bd3a5;
+  --fmt-pdf-bg: rgba(240, 123, 119, 0.16);
+  --fmt-pdf-ink: #f59c98;
+  --fmt-docx-bg: rgba(110, 158, 250, 0.16);
+  --fmt-docx-ink: #93b9ff;
+  --fmt-sub-bg: rgba(235, 176, 80, 0.16);
+  --fmt-sub-ink: #f3c474;
+  --fmt-text-bg: rgba(164, 184, 174, 0.14);
+  --fmt-text-ink: #b8c9c1;
+}

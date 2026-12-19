@@ -1,11 +1,12 @@
 //! Format-agnostic document abstraction and shared editing primitives.
 
+use crate::error::CoreError;
 use crate::format::docx::DocxDoc;
 use crate::format::epub::EpubDoc;
 use crate::format::md::MdDoc;
 use crate::format::pdf::PdfDoc;
 use crate::format::plain::{PlainDoc, PlainKind};
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use std::ops::Range;
 use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
@@ -36,12 +37,12 @@ pub enum OutputMode {
 }
 
 impl std::str::FromStr for OutputMode {
-    type Err = String;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
+    type Err = CoreError;
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
         match value {
             "bilingual" => Ok(Self::Bilingual),
             "replace" => Ok(Self::Replace),
-            _ => Err(format!("invalid output mode: {value}")),
+            _ => Err(CoreError::InvalidOutputMode(value.to_string())),
         }
     }
 }
@@ -80,7 +81,7 @@ pub enum Format {
 }
 
 impl Format {
-    pub fn from_path(path: &Path) -> Result<Format> {
+    pub fn from_path(path: &Path) -> std::result::Result<Format, CoreError> {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -95,11 +96,10 @@ impl Format {
             Some("md" | "markdown") => Ok(Format::Md),
             Some("docx") => Ok(Format::Docx),
             Some("pdf") => Ok(Format::Pdf),
-            other => Err(anyhow!(
-                "unsupported input format {:?} ({}); supported: epub, docx, pdf, srt, vtt, ass, lrc, txt, md",
-                other.unwrap_or("(none)"),
-                path.display()
-            )),
+            other => Err(CoreError::UnsupportedFormat {
+                extension: other.unwrap_or("(none)").to_string(),
+                path: path.display().to_string(),
+            }),
         }
     }
 }

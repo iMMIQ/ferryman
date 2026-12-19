@@ -1,18 +1,18 @@
 //! Job upload, mounted selection preview/create, pagination, cancel, retry, download, and delete.
 
-use super::storage::{file_sha256, path_for_api, resolve_storage_path, SaveStrategy, StorageKind};
+use super::storage::{SaveStrategy, StorageKind, file_sha256, path_for_api, resolve_storage_path};
 use super::store::{CancelOutcome, JobCursor, RetryJobOutcome};
 use super::{
-    now_epoch_seconds, AppError, AppResult, AppState, JobEntry, JobRecord, JobStatus, UserIdentity,
-    DEFAULT_JOB_PAGE_SIZE, MAX_DIRECTORY_FILES, MAX_JOB_PAGE_SIZE, MAX_TEXT_FIELD_BYTES,
-    MAX_UPLOAD_BYTES, MAX_USER_NONTERMINAL_JOBS,
+    AppError, AppResult, AppState, DEFAULT_JOB_PAGE_SIZE, JobEntry, JobRecord, JobStatus,
+    MAX_DIRECTORY_FILES, MAX_JOB_PAGE_SIZE, MAX_TEXT_FIELD_BYTES, MAX_UPLOAD_BYTES,
+    MAX_USER_NONTERMINAL_JOBS, UserIdentity, now_epoch_seconds,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
+use axum::Json;
 use axum::body::Body;
 use axum::extract::{Multipart, Path, Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use ferryman::batch::{is_generated_output, suffixed_output_path};
 use ferryman::format::{Format, OutputMode};
 use ferryman::model_api::{ModelTarget, TranslationSettings};
@@ -90,6 +90,7 @@ pub(super) struct JobListQuery {
     cursor: Option<String>,
     limit: Option<usize>,
     phase: Option<JobPhase>,
+    q: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, ts_rs::TS)]
@@ -115,11 +116,23 @@ impl JobPhase {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq, ts_rs::TS)]
+pub(crate) struct JobPhaseCounts {
+    pub(crate) all: usize,
+    pub(crate) queued: usize,
+    pub(crate) in_progress: usize,
+    pub(crate) completed: usize,
+    pub(crate) partial: usize,
+    pub(crate) cancelled: usize,
+    pub(crate) failed: usize,
+}
+
 #[derive(Serialize, ts_rs::TS)]
 pub(crate) struct JobListResponse {
     jobs: Vec<JobRecord>,
     next_cursor: Option<String>,
     total: usize,
+    counts: JobPhaseCounts,
 }
 #[derive(Serialize, ts_rs::TS)]
 pub(crate) struct ActiveJobsResponse {
@@ -198,7 +211,11 @@ pub(super) async fn list_jobs(
         .limit
         .unwrap_or(DEFAULT_JOB_PAGE_SIZE)
         .clamp(1, MAX_JOB_PAGE_SIZE);
-    let page = s.store.list_page(id.owner, q.phase, cursor, lim).await?;
+    let query = q.q.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let page = s
+        .store
+        .list_page(id.owner, q.phase, query, cursor, lim)
+        .await?;
     let next_cursor = page
         .next_cursor
         .map(|c| format!("{}:{}", c.created_at, c.id));
@@ -206,6 +223,7 @@ pub(super) async fn list_jobs(
         jobs: page.jobs,
         next_cursor,
         total: page.total,
+        counts: page.counts,
     })
     .into_response())
 }

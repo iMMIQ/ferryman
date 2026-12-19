@@ -1,10 +1,8 @@
-//! SQLite single source of truth (jobs, models, receipts), AEAD API-key cipher, and sweeper.
+//! SQLite single source of truth (jobs, models, receipts), AEAD API-key cipher, and cache eviction.
 
 use super::jobs::{JobPhase, JobPhaseCounts};
 use super::models::{ModelInfo, StoredModel};
-use super::{
-    AppState, JOB_SWEEP_BATCH, JobEntry, JobRecord, JobStatus, StorageKind, now_epoch_seconds,
-};
+use super::{JobEntry, JobRecord, JobStatus, StorageKind, now_epoch_seconds};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use ferryman::{format::OutputMode, model_api::TranslationSettings};
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
@@ -15,7 +13,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use uuid::Uuid;
 
 const SCHEMA_VERSION: i64 = 6;
@@ -832,69 +830,6 @@ fn migrate_legacy_to_v6(conn: &mut Connection) -> Result<()> {
     }
     tx.commit()?;
     Ok(())
-}
-
-pub(crate) async fn sweep_terminal_jobs(state: &AppState, retention: Duration) {
-    let cutoff = now_epoch_seconds().saturating_sub(retention.as_secs());
-    let mut swept = 0usize;
-    loop {
-        let expired = match state.store.expired_terminal(cutoff, JOB_SWEEP_BATCH).await {
-            Ok(v) if !v.is_empty() => v,
-            Ok(_) => break,
-            Err(e) => {
-                error!(%e, "list expired terminal jobs");
-                return;
-            }
-        };
-        let (n, mut removed) = (expired.len(), 0usize);
-        for cand in expired {
-            if state.running.lock().await.contains_key(&cand.record.id) {
-                continue;
-            }
-            let deleted = match state
-                .store
-                .delete_expired_terminal(cand.owner.clone(), cand.record.id, cutoff)
-                .await
-            {
-                Ok(v) => v,
-                Err(err) => {
-                    warn!(id = %cand.record.id, %err, "delete expired terminal job");
-                    continue;
-                }
-            };
-            if !deleted {
-                continue;
-            }
-            if let Err(err) = tokio::fs::remove_dir_all(&cand.dir).await
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                warn!(id = %cand.record.id, %err, "remove expired job dir");
-            }
-            state.events.emit_deleted(&cand.owner, cand.record.id);
-            removed += 1;
-        }
-        swept += removed;
-        if removed == 0 || n < JOB_SWEEP_BATCH {
-            break;
-        }
-    }
-    if swept > 0 {
-        info!(jobs = swept, "swept expired terminal jobs");
-    }
-    sweep_expired_submissions(state, retention).await;
-}
-
-pub(crate) async fn sweep_expired_submissions(state: &AppState, retention: Duration) {
-    let cutoff = now_epoch_seconds().saturating_sub(retention.as_secs());
-    if let Some(n) = state
-        .store
-        .delete_expired_submissions(cutoff)
-        .await
-        .ok()
-        .filter(|&n| n > 0)
-    {
-        info!(submissions = n, "swept expired submission receipts");
-    }
 }
 
 pub(crate) async fn evict_user_caches(data_dir: &Path, max_bytes: u64, ttl: Duration) {

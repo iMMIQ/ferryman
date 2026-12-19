@@ -1,25 +1,23 @@
-//! EPUB backend: OPF spine resolution + single-pass lol_html extraction & byte-range rewriting.
+//! EPUB backend: OPF spine resolution + `quick-xml` XHTML event-stream extraction & rewriting.
 
 use crate::archive::ZipDoc;
 use crate::format::{
-    Document, OutputMode, Segment, SegmentId, apply_edits, distribute_graphemes, xml_escape,
+    Document, OutputMode, Segment, SegmentId, distribute_graphemes, strip_xml_forbidden,
 };
 use anyhow::{Context, Result, anyhow, ensure};
-use lol_html::{HtmlRewriter, Settings, doc_text, element, end_tag};
-use std::borrow::Cow;
-use std::cell::RefCell;
+use quick_xml::Reader;
+use quick_xml::Writer;
+use quick_xml::events::{BytesEnd, BytesRef, BytesStart, BytesText, Event};
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::path::Path;
-use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 
-const STYLE_HTML: &str = "<style type=\"text/css\">.hy-zh{display:block;margin:.4em 0 .9em;\
+const STYLE_CSS: &str = ".hy-zh{display:block;margin:.4em 0 .9em;\
     padding:.15em 0 .15em .7em;border-left:2px solid #8aa;color:#3a3a3a;font-size:.96em;\
-    line-height:1.5;}</style>";
+    line-height:1.5;}";
 
-fn local_tag_name(tag: &str) -> &str {
-    tag.rsplit(':').next().unwrap_or(tag)
+fn local_tag_name(raw: &str) -> String {
+    raw.rsplit(':').next().unwrap_or(raw).to_ascii_lowercase()
 }
 
 fn is_block_tag(local: &str) -> bool {
@@ -50,29 +48,62 @@ fn is_suppress_tag(local: &str) -> bool {
     )
 }
 
-fn decode_source_range(raw: &str) -> Cow<'_, str> {
-    if let Some(inner) = raw
-        .strip_prefix("<![CDATA[")
-        .and_then(|s| s.strip_suffix("]]>"))
-    {
-        Cow::Borrowed(inner)
-    } else {
-        html_escape::decode_html_entities(raw)
+fn is_container_tag(local: &str) -> bool {
+    matches!(
+        local,
+        "ol" | "ul"
+            | "dl"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "section"
+            | "article"
+            | "aside"
+            | "header"
+            | "footer"
+            | "figure"
+            | "hr"
+    )
+}
+
+fn decode_general_ref(r: &BytesRef<'_>) -> String {
+    if let Ok(Some(ch)) = r.resolve_char_ref() {
+        return ch.to_string();
     }
+    let entity = format!("&{};", &**r);
+    html_escape::decode_html_entities(&entity).into_owned()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InsertPos {
+    Before(usize),
+    After(usize),
+}
+
+struct TextRun {
+    start_idx: usize,
+    end_idx: usize,
+    weight: usize,
 }
 
 struct Block {
     text: String,
     tag: String,
     leaf: bool,
-    end: Option<usize>,
-    ranges: Vec<Range<usize>>,
+    insert: Option<InsertPos>,
+    runs: Vec<TextRun>,
 }
+
 struct FileIr {
     entry_idx: usize,
+    has_bom: bool,
+    events: Vec<Event<'static>>,
     head_end: Option<usize>,
     blocks: Vec<Block>,
 }
+
 pub struct EpubDoc {
     zip: ZipDoc,
     files: Vec<FileIr>,
@@ -87,12 +118,8 @@ impl EpubDoc {
         for cpath in &content {
             let Some(idx) = zip.find(cpath) else { continue };
             let src = String::from_utf8_lossy(&zip.entries[idx].data);
-            if let Ok((head_end, blocks)) = extract_html(&src) {
-                files.push(FileIr {
-                    entry_idx: idx,
-                    head_end,
-                    blocks,
-                });
+            if let Ok(file_ir) = parse_xhtml(idx, &src) {
+                files.push(file_ir);
             }
         }
         ensure!(
@@ -118,10 +145,38 @@ impl EpubDoc {
     }
 }
 
+fn build_style_events() -> Vec<Event<'static>> {
+    let mut start = BytesStart::new("style");
+    start.push_attribute(("type", "text/css"));
+    vec![
+        Event::Start(start),
+        Event::Text(BytesText::from_escaped(STYLE_CSS).into_owned()),
+        Event::End(BytesEnd::new("style")),
+    ]
+}
+
+fn build_bilingual_events(tag: &str, translation: &str) -> Vec<Event<'static>> {
+    let wt: &'static str = match tag {
+        "dt" => "dt",
+        "dd" => "dd",
+        "span" => "span",
+        _ => "p",
+    };
+    let mut start = BytesStart::new(wt);
+    start.push_attribute(("class", "hy-zh"));
+    let clean = strip_xml_forbidden(translation);
+    vec![
+        Event::Start(start),
+        Event::Text(BytesText::new(&clean).into_owned()),
+        Event::End(BytesEnd::new(wt)),
+    ]
+}
+
 impl Document for EpubDoc {
     fn format_name(&self) -> &'static str {
         "epub"
     }
+
     fn segments(&self) -> Vec<Segment> {
         self.seg_index
             .iter()
@@ -132,6 +187,7 @@ impl Document for EpubDoc {
             })
             .collect()
     }
+
     fn write(&mut self, trs: &[(SegmentId, String)], out: &Path, mode: OutputMode) -> Result<()> {
         let mut per_file: Vec<HashMap<usize, &str>> = vec![HashMap::new(); self.files.len()];
         for (id, tr) in trs {
@@ -141,509 +197,333 @@ impl Document for EpubDoc {
         }
         let mut overrides = HashMap::with_capacity(self.files.len());
         for (fi, file) in self.files.iter().enumerate() {
-            let src = String::from_utf8_lossy(&self.zip.entries[file.entry_idx].data).into_owned();
-            let mut edits = Vec::new();
-            if mode == OutputMode::Bilingual
-                && let Some(p) = file.head_end
-            {
-                edits.push((p..p, STYLE_HTML.into()));
+            let mut buf = Vec::new();
+            if file.has_bom {
+                buf.extend_from_slice("\u{FEFF}".as_bytes());
             }
-            for (bi, b) in file.blocks.iter().enumerate().filter(|(_, b)| b.leaf) {
-                let Some(&tr) = per_file[fi].get(&bi) else {
-                    continue;
-                };
-                if mode == OutputMode::Bilingual {
-                    if let Some(p) = b.end {
-                        let wt = match b.tag.as_str() {
-                            "dt" | "dd" | "span" => b.tag.as_str(),
-                            _ => "p",
-                        };
-                        edits.push((
-                            p..p,
-                            format!("<{wt} class=\"hy-zh\">{}</{wt}>", xml_escape(tr)),
-                        ));
+            let mut writer = Writer::new(buf);
+
+            match mode {
+                OutputMode::Bilingual => {
+                    let mut before: HashMap<usize, Vec<Event<'static>>> = HashMap::new();
+                    let mut after: HashMap<usize, Vec<Event<'static>>> = HashMap::new();
+                    if let Some(head_end) = file.head_end {
+                        before
+                            .entry(head_end)
+                            .or_default()
+                            .extend(build_style_events());
                     }
-                } else {
-                    let weights: Vec<usize> = b
-                        .ranges
-                        .iter()
-                        .map(|r| {
-                            let d = decode_source_range(&src[r.clone()]);
-                            if d.trim().is_empty() {
-                                0
-                            } else {
-                                d.graphemes(true).count()
+                    for (bi, b) in file.blocks.iter().enumerate().filter(|(_, b)| b.leaf) {
+                        let Some(&tr) = per_file[fi].get(&bi) else {
+                            continue;
+                        };
+                        if let Some(pos) = b.insert {
+                            let evs = build_bilingual_events(&b.tag, tr);
+                            match pos {
+                                InsertPos::Before(idx) => {
+                                    before.entry(idx).or_default().extend(evs)
+                                }
+                                InsertPos::After(idx) => after.entry(idx).or_default().extend(evs),
                             }
-                        })
-                        .collect();
-                    for ((r, &w), s) in b
-                        .ranges
-                        .iter()
-                        .zip(&weights)
-                        .zip(distribute_graphemes(tr, &weights))
-                    {
-                        if w == 0 {
+                        }
+                    }
+                    for (idx, ev) in file.events.iter().enumerate() {
+                        if let Some(evs) = before.get(&idx) {
+                            for extra in evs {
+                                writer.write_event(extra.borrow())?;
+                            }
+                        }
+                        writer.write_event(ev.borrow())?;
+                        if let Some(evs) = after.get(&idx) {
+                            for extra in evs {
+                                writer.write_event(extra.borrow())?;
+                            }
+                        }
+                    }
+                }
+                OutputMode::Replace => {
+                    let mut run_repls: HashMap<usize, (usize, String)> = HashMap::new();
+                    for (bi, b) in file.blocks.iter().enumerate().filter(|(_, b)| b.leaf) {
+                        let Some(&tr) = per_file[fi].get(&bi) else {
+                            continue;
+                        };
+                        let weights: Vec<usize> = b.runs.iter().map(|r| r.weight).collect();
+                        for (run, piece) in b.runs.iter().zip(distribute_graphemes(tr, &weights)) {
+                            if run.weight == 0 {
+                                continue;
+                            }
+                            run_repls.insert(run.start_idx, (run.end_idx, piece.to_owned()));
+                        }
+                    }
+                    let mut idx = 0;
+                    while idx < file.events.len() {
+                        if let Some((end_idx, piece)) = run_repls.get(&idx) {
+                            let clean = strip_xml_forbidden(piece);
+                            if !clean.is_empty() {
+                                writer.write_event(Event::Text(BytesText::new(&clean)))?;
+                            }
+                            idx = end_idx + 1;
                             continue;
                         }
-                        edits.push((r.clone(), xml_escape(s)));
+                        writer.write_event(file.events[idx].borrow())?;
+                        idx += 1;
                     }
                 }
             }
-            overrides.insert(file.entry_idx, apply_edits(&src, edits).into_bytes());
+            overrides.insert(file.entry_idx, writer.into_inner());
         }
         self.zip.write_with_overrides(out, true, &overrides)
     }
 }
 
-fn is_html_void_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
+struct OpenBlock {
+    block_idx: usize,
+    tag: String,
+    had_child_block: bool,
+    pending_run_start: Option<usize>,
+    pending_run_text: String,
 }
 
-fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
-    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
-        return None;
-    }
-    haystack.windows(needle_lower.len()).position(|w| {
-        w.iter()
-            .zip(needle_lower)
-            .all(|(a, b)| a.to_ascii_lowercase() == *b)
-    })
-}
-
-fn find_closing_raw_tag(bytes: &[u8], tag_lower: &str) -> Option<usize> {
-    let prefix = format!("</{tag_lower}");
-    let prefix_bytes = prefix.as_bytes();
-    let mut offset = 0;
-    while let Some(rel) = find_ascii_ci(&bytes[offset..], prefix_bytes) {
-        let mut j = offset + rel + prefix_bytes.len();
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j < bytes.len() && bytes[j] == b'>' {
-            return Some(j + 1);
-        }
-        offset = offset + rel + 2;
-    }
-    None
-}
-
-fn is_blank_html_text(raw: &str) -> bool {
-    html_escape::decode_html_entities(raw).trim().is_empty()
-}
-
-fn advance_past_inline_close_tags(html: &str, mut pos: usize) -> usize {
-    let bytes = html.as_bytes();
-    loop {
-        let rest = &bytes[pos..];
-        let ws = rest.iter().take_while(|b| b.is_ascii_whitespace()).count();
-        let after_ws = &bytes[pos + ws..];
-        if !after_ws.starts_with(b"</") {
-            break;
-        }
-        let name_start = pos + ws + 2;
-        let mut name_end = name_start;
-        while name_end < bytes.len()
-            && (bytes[name_end].is_ascii_alphanumeric()
-                || matches!(bytes[name_end], b'-' | b':' | b'_'))
-        {
-            name_end += 1;
-        }
-        let tag = html[name_start..name_end].to_ascii_lowercase();
-        if !matches!(
-            local_tag_name(&tag),
-            "a" | "abbr"
-                | "b"
-                | "bdi"
-                | "bdo"
-                | "cite"
-                | "code"
-                | "data"
-                | "del"
-                | "dfn"
-                | "em"
-                | "i"
-                | "ins"
-                | "kbd"
-                | "mark"
-                | "q"
-                | "rb"
-                | "rp"
-                | "rt"
-                | "rtc"
-                | "ruby"
-                | "s"
-                | "samp"
-                | "small"
-                | "span"
-                | "strong"
-                | "sub"
-                | "sup"
-                | "time"
-                | "u"
-                | "var"
-        ) {
-            break;
-        }
-        let mut j = name_end;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j < bytes.len() && bytes[j] == b'>' {
-            pos = j + 1;
-        } else {
-            break;
-        }
-    }
-    pos
-}
-
-/// Replaces XHTML self-closing non-void tags (`<title/>`, `<p/>`, `<code/>`, etc.) with `<!---->`
-/// and unwraps `<![CDATA[...]]>` into escaped text so the HTML5 parser preserves XHTML text and
-/// never enters broken rawtext/RCDATA states, while returning a monotonic `(sanitized_pos, orig_pos)`
-/// map to recover exact source byte offsets.
-fn neutralize_xhtml_self_closing(html: &str) -> (String, Vec<(usize, usize)>) {
-    let bytes = html.as_bytes();
-    let mut out = String::with_capacity(html.len());
-    let mut map = vec![(0usize, 0usize)];
-    let (mut i, mut last_copy) = (0usize, 0usize);
-
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        if bytes[i..].starts_with(b"<!--") {
-            i = match find_ascii_ci(&bytes[i + 4..], b"-->") {
-                Some(rel) => i + 4 + rel + 3,
-                None => bytes.len(),
-            };
-            continue;
-        }
-        if bytes[i..].starts_with(b"<![CDATA[") {
-            if let Some(rel) = find_ascii_ci(&bytes[i + 9..], b"]]>") {
-                let cdata_end = i + 9 + rel + 3;
-                let inner = &html[i + 9..i + 9 + rel];
-                out.push_str(&html[last_copy..i]);
-                map.push((out.len(), i));
-                out.push_str(&xml_escape(inner));
-                map.push((out.len(), cdata_end));
-                last_copy = cdata_end;
-                i = cdata_end;
+impl OpenBlock {
+    fn flush_run(&mut self, blocks: &mut [Block], last_idx: usize) {
+        if let Some(start_idx) = self.pending_run_start.take() {
+            let decoded = std::mem::take(&mut self.pending_run_text);
+            let weight = if decoded.trim().is_empty() {
+                0
             } else {
-                i = bytes.len();
-            }
-            continue;
-        }
-        if bytes[i..].starts_with(b"<?") {
-            i = match find_ascii_ci(&bytes[i + 2..], b"?>") {
-                Some(rel) => i + 2 + rel + 2,
-                None => bytes.len(),
+                decoded.graphemes(true).count()
             };
-            continue;
+            blocks[self.block_idx].runs.push(TextRun {
+                start_idx,
+                end_idx: last_idx,
+                weight,
+            });
         }
-        let name_start = i + 1;
-        if name_start >= bytes.len() || !bytes[name_start].is_ascii_alphabetic() {
-            i += 1;
-            continue;
-        }
-        let mut name_end = name_start;
-        while name_end < bytes.len()
-            && (bytes[name_end].is_ascii_alphanumeric()
-                || matches!(bytes[name_end], b'-' | b':' | b'_'))
-        {
-            name_end += 1;
-        }
-        let tag_lower = html[name_start..name_end].to_ascii_lowercase();
-        let (mut j, mut quote) = (name_end, None::<u8>);
-        while j < bytes.len() {
-            match (quote, bytes[j]) {
-                (Some(q), b) if b == q => quote = None,
-                (None, b'"' | b'\'') => quote = Some(bytes[j]),
-                (None, b'>') => break,
-                _ => {}
-            }
-            j += 1;
-        }
-        if j >= bytes.len() {
+    }
+}
+
+fn flush_mixed_leaf(frame: &mut OpenBlock, blocks: &mut Vec<Block>, insert_before_idx: usize) {
+    if let Some(last_end) = blocks[frame.block_idx].runs.last().map(|r| r.end_idx) {
+        frame.flush_run(blocks, last_end);
+    }
+    if blocks[frame.block_idx].text.trim().is_empty() {
+        return;
+    }
+    let text = std::mem::take(&mut blocks[frame.block_idx].text);
+    let runs = std::mem::take(&mut blocks[frame.block_idx].runs);
+    blocks.push(Block {
+        text,
+        tag: "span".into(),
+        leaf: true,
+        insert: Some(InsertPos::Before(insert_before_idx)),
+        runs,
+    });
+}
+
+fn close_orphan(mut frame: OpenBlock, blocks: &mut Vec<Block>, insert_before_idx: usize) {
+    if let Some(start) = frame.pending_run_start {
+        let last = insert_before_idx.saturating_sub(1).max(start);
+        frame.flush_run(blocks, last);
+    }
+    if blocks[frame.block_idx].text.trim().is_empty() {
+        return;
+    }
+    if frame.had_child_block {
+        let text = std::mem::take(&mut blocks[frame.block_idx].text);
+        let runs = std::mem::take(&mut blocks[frame.block_idx].runs);
+        blocks.push(Block {
+            text,
+            tag: "span".into(),
+            leaf: true,
+            insert: Some(InsertPos::Before(insert_before_idx)),
+            runs,
+        });
+    } else {
+        let b = &mut blocks[frame.block_idx];
+        b.tag = "span".into();
+        b.leaf = true;
+        b.insert = Some(InsertPos::Before(insert_before_idx));
+    }
+}
+
+fn parse_xhtml(entry_idx: usize, raw_html: &str) -> Result<FileIr> {
+    let (has_bom, html) = match raw_html.strip_prefix('\u{FEFF}') {
+        Some(stripped) => (true, stripped),
+        None => (false, raw_html),
+    };
+    let mut reader = Reader::from_str(html);
+    reader.config_mut().check_end_names = false;
+
+    let mut events = Vec::new();
+    let mut head_end = None;
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut block_stack: Vec<OpenBlock> = Vec::new();
+    let mut sup_stack: Vec<(String, usize)> = Vec::new();
+    let mut body_depth: usize = 0;
+
+    loop {
+        let ev = reader.read_event().context("parse XHTML")?;
+        if matches!(ev, Event::Eof) {
             break;
         }
-        let tag_end = j + 1;
-        let mut prev = j;
-        while prev > name_end && bytes[prev - 1].is_ascii_whitespace() {
-            prev -= 1;
-        }
-        let self_closing = prev > name_end && bytes[prev - 1] == b'/';
-        let local_lower = local_tag_name(&tag_lower);
-        if self_closing && !is_html_void_tag(local_lower) {
-            out.push_str(&html[last_copy..i]);
-            out.push_str("<!---->");
-            map.push((out.len(), tag_end));
-            last_copy = tag_end;
-            i = tag_end;
-        } else if !self_closing && matches!(local_lower, "script" | "style") {
-            i = match find_closing_raw_tag(&bytes[tag_end..], &tag_lower) {
-                Some(rel_end) => tag_end + rel_end,
-                None => bytes.len(),
-            };
-        } else {
-            i = tag_end;
-        }
-    }
-    out.push_str(&html[last_copy..]);
-    (out, map)
-}
-
-fn map_offset(map: &[(usize, usize)], pos: usize) -> usize {
-    let idx = map.partition_point(|&(s, _)| s <= pos).saturating_sub(1);
-    let (s_base, o_base) = map[idx];
-    let mapped = o_base + (pos - s_base);
-    if let Some(&(_, next_o)) = map.get(idx + 1) {
-        mapped.min(next_o)
-    } else {
-        mapped
-    }
-}
-
-fn extract_html(html: &str) -> Result<(Option<usize>, Vec<Block>)> {
-    let (sanitized, offsets) = neutralize_xhtml_self_closing(html);
-    let offsets = Rc::new(offsets);
-    let html_rc = Rc::new(html.to_string());
-    #[derive(Default)]
-    struct St {
-        head_end: Option<usize>,
-        blocks: Vec<Block>,
-        stack: Vec<(usize, bool)>,
-        sup_stack: Vec<(usize, usize)>,
-        next_sup_id: usize,
-        body_depth: usize,
-    }
-    let st = Rc::new(RefCell::new(St::default()));
-    let (se, stext) = (st.clone(), st.clone());
-    let (oe, otext) = (offsets.clone(), offsets);
-    let he = html_rc;
-    let cfg = Settings::new()
-        .append_element_content_handler(element!("*", move |el| {
-            let tag_name = el.tag_name();
-            let local = local_tag_name(&tag_name).to_ascii_lowercase();
-            if local == "head" {
-                let s = se.clone();
-                let o = oe.clone();
-                let _ = el.on_end_tag(end_tag!(move |end| {
-                    s.borrow_mut().head_end =
-                        Some(map_offset(&o, end.source_location().bytes().start));
-                    Ok(())
-                }));
-            }
-            if local == "body" && el.can_have_content() {
-                se.borrow_mut().body_depth += 1;
-                let s = se.clone();
-                let _ = el.on_end_tag(end_tag!(move |_| {
-                    let mut st = s.borrow_mut();
-                    st.body_depth = st.body_depth.saturating_sub(1);
-                    Ok(())
-                }));
-                return Ok(());
-            }
-            if local == "br" {
-                let mut s = se.borrow_mut();
-                if s.sup_stack.is_empty()
-                    && let Some(&(id, _)) = s.stack.last()
+        let ev_idx = events.len();
+        match &ev {
+            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => {
+                if body_depth > 0
+                    && sup_stack.is_empty()
+                    && let Some(top) = block_stack.last_mut()
                 {
-                    s.blocks[id].text.push('\n');
-                }
-                return Ok(());
-            }
-            if is_suppress_tag(&local) {
-                if el.can_have_content() {
-                    let s = se.clone();
-                    let sup_id = {
-                        let mut st = se.borrow_mut();
-                        let id = st.next_sup_id;
-                        st.next_sup_id += 1;
-                        id
+                    let piece = match &ev {
+                        Event::Text(t) => t.xml10_content().into_owned(),
+                        Event::CData(c) => c.xml10_content().into_owned(),
+                        Event::GeneralRef(r) => decode_general_ref(r),
+                        _ => unreachable!(),
                     };
-                    if el
-                        .on_end_tag(end_tag!(move |_| {
-                            let mut st = s.borrow_mut();
-                            if let Some(pos) =
-                                st.sup_stack.iter().rposition(|&(id, _)| id == sup_id)
-                            {
-                                st.sup_stack.truncate(pos);
-                            }
-                            Ok(())
-                        }))
-                        .is_ok()
-                    {
-                        let mut st = se.borrow_mut();
-                        let depth = st.stack.len();
-                        st.sup_stack.push((sup_id, depth));
-                    }
-                }
-                return Ok(());
-            }
-            if is_block_tag(&local) {
-                if !el.can_have_content() {
-                    return Ok(());
-                }
-                let mut s = se.borrow_mut();
-                if !s.sup_stack.is_empty() {
-                    return Ok(());
-                }
-                if let Some(top) = s.stack.last_mut() {
-                    let parent_id = top.0;
-                    top.1 = true;
-                    if !is_blank_html_text(&s.blocks[parent_id].text)
-                        && let Some(last_end) = s.blocks[parent_id].ranges.last().map(|r| r.end)
-                    {
-                        let text = std::mem::take(&mut s.blocks[parent_id].text);
-                        let ranges = std::mem::take(&mut s.blocks[parent_id].ranges);
-                        let insert_end = advance_past_inline_close_tags(&he, last_end);
-                        s.blocks.push(Block {
-                            text,
-                            tag: "span".into(),
-                            leaf: true,
-                            end: Some(insert_end),
-                            ranges,
-                        });
-                    }
-                }
-                let el_id = s.blocks.len();
-                let insert_inside = matches!(local.as_str(), "li" | "td" | "th" | "caption");
-                s.blocks.push(Block {
-                    text: String::new(),
-                    tag: local,
-                    leaf: false,
-                    end: None,
-                    ranges: Vec::new(),
-                });
-                s.stack.push((el_id, false));
-                let sb = se.clone();
-                let ob = oe.clone();
-                let hb = he.clone();
-                let _ = el.on_end_tag(end_tag!(move |end| {
-                    let mut s = sb.borrow_mut();
-                    let Some(pos) = s.stack.iter().rposition(|&(sid, _)| sid == el_id) else {
-                        return Ok(());
-                    };
-                    while s.stack.len() > pos + 1 {
-                        if let Some((orphan_id, orphan_nested)) = s.stack.pop()
-                            && !is_blank_html_text(&s.blocks[orphan_id].text)
-                            && let Some(last_end) = s.blocks[orphan_id].ranges.last().map(|r| r.end)
-                        {
-                            let insert_end = advance_past_inline_close_tags(&hb, last_end);
-                            if orphan_nested {
-                                let text = std::mem::take(&mut s.blocks[orphan_id].text);
-                                let ranges = std::mem::take(&mut s.blocks[orphan_id].ranges);
-                                s.blocks.push(Block {
-                                    text,
-                                    tag: "span".into(),
-                                    leaf: true,
-                                    end: Some(insert_end),
-                                    ranges,
-                                });
-                            } else {
-                                s.blocks[orphan_id].tag = "span".into();
-                                s.blocks[orphan_id].leaf = true;
-                                s.blocks[orphan_id].end = Some(insert_end);
-                            }
+                    if !piece.is_empty() {
+                        blocks[top.block_idx].text.push_str(&piece);
+                        if top.pending_run_start.is_none() {
+                            top.pending_run_start = Some(ev_idx);
                         }
+                        top.pending_run_text.push_str(&piece);
                     }
-                    let (id, nested) = s.stack.pop().unwrap();
-                    let new_depth = s.stack.len();
-                    s.sup_stack.retain(|&(_, d)| d <= new_depth);
-                    if !is_blank_html_text(&s.blocks[id].text) {
-                        if !nested {
-                            s.blocks[id].leaf = true;
-                            let loc = end.source_location().bytes();
-                            let pos = if insert_inside { loc.start } else { loc.end };
-                            s.blocks[id].end = Some(map_offset(&ob, pos));
-                        } else if let Some(last_end) = s.blocks[id].ranges.last().map(|r| r.end) {
-                            let text = std::mem::take(&mut s.blocks[id].text);
-                            let ranges = std::mem::take(&mut s.blocks[id].ranges);
-                            let insert_end = advance_past_inline_close_tags(&hb, last_end);
-                            s.blocks.push(Block {
-                                text,
-                                tag: "span".into(),
-                                leaf: true,
-                                end: Some(insert_end),
-                                ranges,
+                }
+            }
+            _ => {
+                // Any non-text event terminates a contiguous text run in the active block.
+                if let Some(top) = block_stack.last_mut()
+                    && top.pending_run_start.is_some()
+                {
+                    top.flush_run(&mut blocks, ev_idx.saturating_sub(1));
+                }
+                match &ev {
+                    Event::Start(e) => {
+                        let local = local_tag_name(e.name().as_ref());
+                        if local == "body" {
+                            body_depth += 1;
+                        } else if local == "br" {
+                            if body_depth > 0
+                                && sup_stack.is_empty()
+                                && let Some(top) = block_stack.last()
+                            {
+                                blocks[top.block_idx].text.push('\n');
+                            }
+                        } else if is_suppress_tag(&local) {
+                            sup_stack.push((local, block_stack.len()));
+                        } else if is_container_tag(&local) && body_depth > 0 && sup_stack.is_empty()
+                        {
+                            if let Some(parent) = block_stack.last_mut() {
+                                parent.had_child_block = true;
+                                flush_mixed_leaf(parent, &mut blocks, ev_idx);
+                            }
+                        } else if is_block_tag(&local) && body_depth > 0 && sup_stack.is_empty() {
+                            // Implicitly close an unclosed `<p>` when another `<p>` starts.
+                            if local == "p"
+                                && block_stack.last().is_some_and(|top| top.tag == "p")
+                                && let Some(prev_p) = block_stack.pop()
+                            {
+                                close_orphan(prev_p, &mut blocks, ev_idx);
+                            }
+                            if let Some(parent) = block_stack.last_mut() {
+                                parent.had_child_block = true;
+                                flush_mixed_leaf(parent, &mut blocks, ev_idx);
+                            }
+                            let block_idx = blocks.len();
+                            blocks.push(Block {
+                                text: String::new(),
+                                tag: local.clone(),
+                                leaf: false,
+                                insert: None,
+                                runs: Vec::new(),
+                            });
+                            block_stack.push(OpenBlock {
+                                block_idx,
+                                tag: local,
+                                had_child_block: false,
+                                pending_run_start: None,
+                                pending_run_text: String::new(),
                             });
                         }
                     }
-                    Ok(())
-                }));
-            }
-            Ok(())
-        }))
-        .append_document_content_handler(doc_text!(move |tc| {
-            let mut s = stext.borrow_mut();
-            if s.body_depth == 0 || !s.sup_stack.is_empty() {
-                return Ok(());
-            }
-            if let Some(&(id, _)) = s.stack.last() {
-                s.blocks[id].text.push_str(tc.as_str());
-                let raw_r = tc.source_location().bytes();
-                let r = map_offset(&otext, raw_r.start)..map_offset(&otext, raw_r.end);
-                if !r.is_empty() {
-                    let rs = &mut s.blocks[id].ranges;
-                    if let Some(last) = rs.last_mut().filter(|l| l.end == r.start) {
-                        last.end = r.end;
-                    } else {
-                        rs.push(r);
+                    Event::Empty(e) => {
+                        let local = local_tag_name(e.name().as_ref());
+                        if local == "br"
+                            && body_depth > 0
+                            && sup_stack.is_empty()
+                            && let Some(top) = block_stack.last()
+                        {
+                            blocks[top.block_idx].text.push('\n');
+                        }
                     }
+                    Event::End(e) => {
+                        let local = local_tag_name(e.name().as_ref());
+                        if local == "head" {
+                            head_end = Some(ev_idx);
+                        }
+                        if is_suppress_tag(&local)
+                            && let Some(pos) = sup_stack.iter().rposition(|(t, _)| *t == local)
+                        {
+                            sup_stack.truncate(pos);
+                        } else if local == "body" {
+                            while let Some(orphan) = block_stack.pop() {
+                                close_orphan(orphan, &mut blocks, ev_idx);
+                            }
+                            body_depth = body_depth.saturating_sub(1);
+                        } else if is_block_tag(&local)
+                            && sup_stack.is_empty()
+                            && let Some(pos) = block_stack.iter().rposition(|b| b.tag == local)
+                        {
+                            while block_stack.len() > pos + 1 {
+                                if let Some(orphan) = block_stack.pop() {
+                                    close_orphan(orphan, &mut blocks, ev_idx);
+                                }
+                            }
+                            let frame = block_stack.pop().unwrap();
+                            let new_depth = block_stack.len();
+                            sup_stack.retain(|&(_, d)| d <= new_depth);
+                            if !blocks[frame.block_idx].text.trim().is_empty() {
+                                if !frame.had_child_block {
+                                    let insert_inside =
+                                        matches!(local.as_str(), "li" | "td" | "th" | "caption");
+                                    let b = &mut blocks[frame.block_idx];
+                                    b.leaf = true;
+                                    b.insert = Some(if insert_inside {
+                                        InsertPos::Before(ev_idx)
+                                    } else {
+                                        InsertPos::After(ev_idx)
+                                    });
+                                } else {
+                                    let text = std::mem::take(&mut blocks[frame.block_idx].text);
+                                    let runs = std::mem::take(&mut blocks[frame.block_idx].runs);
+                                    blocks.push(Block {
+                                        text,
+                                        tag: "span".into(),
+                                        leaf: true,
+                                        insert: Some(InsertPos::Before(ev_idx)),
+                                        runs,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
-            Ok(())
-        }));
-    let mut rw = HtmlRewriter::new(cfg, |_: &[u8]| {});
-    rw.write(sanitized.as_bytes())?;
-    rw.end()?;
-    let mut state = Rc::try_unwrap(st).ok().unwrap().into_inner();
-    while let Some((orphan_id, orphan_nested)) = state.stack.pop() {
-        if !is_blank_html_text(&state.blocks[orphan_id].text)
-            && let Some(last_end) = state.blocks[orphan_id].ranges.last().map(|r| r.end)
-        {
-            let insert_end = advance_past_inline_close_tags(html, last_end);
-            if orphan_nested {
-                let text = std::mem::take(&mut state.blocks[orphan_id].text);
-                let ranges = std::mem::take(&mut state.blocks[orphan_id].ranges);
-                state.blocks.push(Block {
-                    text,
-                    tag: "span".into(),
-                    leaf: true,
-                    end: Some(insert_end),
-                    ranges,
-                });
-            } else {
-                state.blocks[orphan_id].tag = "span".into();
-                state.blocks[orphan_id].leaf = true;
-                state.blocks[orphan_id].end = Some(insert_end);
-            }
         }
+        events.push(ev.into_owned());
     }
-    for b in &mut state.blocks {
-        b.text = html_escape::decode_html_entities(&b.text).into_owned();
-        if b.text.trim().is_empty() {
-            b.leaf = false;
-        }
+
+    let end_idx = events.len();
+    while let Some(orphan) = block_stack.pop() {
+        close_orphan(orphan, &mut blocks, end_idx);
     }
-    Ok((state.head_end, state.blocks))
+
+    Ok(FileIr {
+        entry_idx,
+        has_bom,
+        events,
+        head_end,
+        blocks,
+    })
 }
 
 fn spine_content_files(zip: &ZipDoc) -> Result<Vec<String>> {
@@ -784,6 +664,10 @@ mod tests {
             let oz = ZipDoc::load(&out).unwrap();
             assert_eq!(oz.entries[0].name, "mimetype");
             let html = oz.read_text("OEBPS/ch1.xhtml").unwrap();
+            assert!(
+                roxmltree::Document::parse(&html).is_ok(),
+                "invalid xml: {html}"
+            );
             assert!(html.contains("<pre>code</pre>"));
             if mode == OutputMode::Bilingual {
                 assert!(
@@ -795,12 +679,14 @@ mod tests {
         }
 
         // Self-closing XHTML tags (<title/>, <code/>, <p/>, <svg/>) and mixed-content <li>.
-        let (head_end, blocks) = extract_html(
+        let file = parse_xhtml(
+            0,
             r#"<html><head><title/></head><body><svg width="10" height="10"/><code/><p/><p>After self-closing</p><li>Chapter 1<ol><li>Section 1.1</li></ol></li></body></html>"#,
         )
         .unwrap();
-        assert!(head_end.is_some());
-        let leaves: Vec<&str> = blocks
+        assert!(file.head_end.is_some());
+        let leaves: Vec<&str> = file
+            .blocks
             .iter()
             .filter(|b| b.leaf)
             .map(|b| b.text.as_str())
@@ -810,7 +696,7 @@ mod tests {
             vec!["After self-closing", "Chapter 1", "Section 1.1"]
         );
 
-        // Calling write() twice on the same EpubDoc must not corrupt stored byte offsets.
+        // Calling write() twice on the same EpubDoc must be pure and idempotent.
         let mut reuse = EpubDoc::open(&src).unwrap();
         let out1 = dir.path().join("reuse-bi.epub");
         let out2 = dir.path().join("reuse-rep.epub");
@@ -837,8 +723,9 @@ mod tests {
             r#"<ol><li><a href="c1.xhtml">Chapter 1</a><ol><li>Sub item</li></ol></li></ol>"#,
             r#"</body></html>"#
         );
-        let (_, edge_blocks) = extract_html(edge_html).unwrap();
-        let edge_leaves: Vec<&str> = edge_blocks
+        let edge_file = parse_xhtml(0, edge_html).unwrap();
+        let edge_leaves: Vec<&str> = edge_file
+            .blocks
             .iter()
             .filter(|b| b.leaf)
             .map(|b| b.text.as_str())
@@ -856,27 +743,37 @@ mod tests {
                 "Sub item",
             ]
         );
-        // Mixed-content <li><a ...>Chapter 1</a><ol> must place bilingual span outside </a>.
-        let ch1 = edge_blocks
+        // Mixed-content <li><a ...>Chapter 1</a><ol> must place bilingual span right before <ol> (outside </a>).
+        let ch1 = edge_file
+            .blocks
             .iter()
             .find(|b| b.leaf && b.text == "Chapter 1")
             .unwrap();
-        let ch1_end = ch1.end.unwrap();
-        assert!(edge_html[ch1_end..].starts_with("<ol>"));
+        let InsertPos::Before(ch1_idx) = ch1.insert.unwrap() else {
+            panic!("expected InsertPos::Before for mixed-content <li>");
+        };
+        assert!(matches!(
+            &edge_file.events[ch1_idx],
+            Event::Start(e) if local_tag_name(e.name().as_ref()) == "ol"
+        ));
 
         // Unclosed block elements at EOF and mixed-content container reading order.
-        let unclosed_html = "<html><body><p>Para 1<p>Para 2</body></html>";
-        let (_, unclosed_blocks) = extract_html(unclosed_html).unwrap();
-        let unclosed_leaves: Vec<&str> = unclosed_blocks
+        let unclosed_file = parse_xhtml(0, "<html><body><p>Para 1<p>Para 2</body></html>").unwrap();
+        let unclosed_leaves: Vec<&str> = unclosed_file
+            .blocks
             .iter()
             .filter(|b| b.leaf)
             .map(|b| b.text.as_str())
             .collect();
         assert_eq!(unclosed_leaves, vec!["Para 1", "Para 2"]);
 
-        let mixed_html = "<html><body><div>Intro<p>Body</p>Outro</div></body></html>";
-        let (_, mixed_blocks) = extract_html(mixed_html).unwrap();
-        let mixed_leaves: Vec<&str> = mixed_blocks
+        let mixed_file = parse_xhtml(
+            0,
+            "<html><body><div>Intro<p>Body</p>Outro</div></body></html>",
+        )
+        .unwrap();
+        let mixed_leaves: Vec<&str> = mixed_file
+            .blocks
             .iter()
             .filter(|b| b.leaf)
             .map(|b| b.text.as_str())
@@ -901,9 +798,10 @@ mod tests {
             r#"<xhtml:p>Figure <svg:svg><svg:text>Label</svg:text></svg:svg> caption.</xhtml:p>"#,
             r#"</xhtml:body></xhtml:html>"#
         );
-        let (ns_head, ns_blocks) = extract_html(ns_html).unwrap();
-        assert!(ns_head.is_some());
-        let ns_leaves: Vec<&str> = ns_blocks
+        let ns_file = parse_xhtml(0, ns_html).unwrap();
+        assert!(ns_file.head_end.is_some());
+        let ns_leaves: Vec<&str> = ns_file
+            .blocks
             .iter()
             .filter(|b| b.leaf)
             .map(|b| b.text.as_str())
@@ -944,6 +842,10 @@ mod tests {
             .unwrap()
             .read_text("OEBPS/ch1.xhtml")
             .unwrap();
+        assert!(
+            roxmltree::Document::parse(&ws_html).is_ok(),
+            "invalid xml: {ws_html}"
+        );
         assert!(ws_html.contains("</b> <i>"), "ws_html={ws_html}");
         assert!(
             ws_html.contains("<em>") && !ws_html.contains("<em></em>"),

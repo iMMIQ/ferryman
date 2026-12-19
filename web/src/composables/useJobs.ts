@@ -1,9 +1,17 @@
-import { reactive, onMounted, onUnmounted } from "vue";
-import { api, isCancelled } from "../lib/api";
+import { computed, reactive, ref, watch, onMounted, onUnmounted } from "vue";
+import {
+  keepPreviousData,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/vue-query";
+import { api } from "../lib/api";
 import { errorText, phase, terminal } from "../lib/format";
 import { t } from "./useI18n";
 import { useToast } from "./useToast";
 import type { Job, JobPage, Phase, PhaseCounts } from "../lib/types";
+
+const JOBS_KEY = ["jobs"] as const;
+const ACTIVE_KEY = ["jobs", "active"] as const;
 
 const isStaleActive = (cand: Job, known: Job | undefined) =>
   !!known &&
@@ -15,61 +23,87 @@ const isStaleActive = (cand: Job, known: Job | undefined) =>
 
 export function useJobs() {
   const toast = useToast();
-  const state = reactive({
-    jobs: [] as Job[],
-    activeJobs: [] as Job[],
-    byId: {} as Record<string, Job>,
-    loaded: false,
-    loading: false,
-    error: "",
-    total: 0,
-    counts: null as PhaseCounts | null,
-    phase: "all" as Phase,
-    search: "",
-    sseState: "connecting" as "connecting" | "live" | "polling",
-    cursors: [null] as (string | null)[],
-    next: null as string | null,
-    get active() {
-      return this.activeJobs.length;
-    },
-    pending: {} as Record<string, boolean>,
-    errors: {} as Record<string, string>,
-    startedAt: {} as Record<string, number>,
-  });
+  const queryClient = useQueryClient();
 
-  const ctrls: Record<string, AbortController | undefined> = {};
+  const phaseFilter = ref<Phase>("all");
+  const searchInput = ref("");
+  const debouncedSearch = ref("");
+  const cursors = ref<(string | null)[]>([null]);
+  const sseState = ref<"connecting" | "live" | "polling">("connecting");
+
+  const byId = reactive<Record<string, Job>>({});
+  const pending = reactive<Record<string, boolean>>({});
+  const errors = reactive<Record<string, string>>({});
+  const startedAt = reactive<Record<string, number>>({});
+
   let sse: EventSource | null = null;
-  let sseLive = false;
   let hadSseDisconnect = false;
-  let timer: ReturnType<typeof setTimeout> | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  let listSeq = 0;
-  let pendingCursors: (string | null)[] | null = null;
   let disposed = false;
 
-  const mergeLive = (items: Job[]) => {
-    const live = new Map(state.activeJobs.map((j) => [j.id, j]));
-    return items.map((j) => {
-      const l = live.get(j.id);
-      if (!l || terminal(j) || isStaleActive(l, j)) return j;
-      return l;
-    });
+  const currentCursor = computed(() => cursors.value.at(-1) ?? null);
+  const listKey = computed(
+    () =>
+      [
+        "jobs",
+        "list",
+        phaseFilter.value,
+        debouncedSearch.value,
+        currentCursor.value,
+      ] as const,
+  );
+
+  const pollInterval = (hasError: boolean, activeCount: number): number => {
+    if (hasError) return 2500;
+    if (sseState.value === "live") return activeCount > 0 ? 15000 : 30000;
+    return activeCount > 0 ? 2500 : 10000;
   };
-  const trackStart = (prev: Job | undefined, next: Job) => {
+
+  const activeQuery = useQuery<{ jobs: Job[] }>({
+    queryKey: ACTIVE_KEY,
+    queryFn: ({ signal }) =>
+      api<{ jobs: Job[] }>("/api/jobs/active", { signal }),
+    refetchInterval: (q) =>
+      pollInterval(q.state.status === "error", q.state.data?.jobs.length ?? 0),
+    refetchIntervalInBackground: false,
+  });
+
+  const listQuery = useQuery<JobPage>({
+    queryKey: listKey,
+    placeholderData: keepPreviousData,
+    queryFn: ({ signal }) => {
+      const q = new URLSearchParams();
+      if (phaseFilter.value !== "all") q.set("phase", phaseFilter.value);
+      const trimmed = debouncedSearch.value.trim();
+      if (trimmed) q.set("q", trimmed);
+      if (currentCursor.value) q.set("cursor", currentCursor.value);
+      return api<JobPage>(`/api/jobs?${q}`, { signal });
+    },
+    refetchInterval: (q) =>
+      pollInterval(
+        q.state.status === "error",
+        activeQuery.data.value?.jobs.length ?? 0,
+      ),
+    refetchIntervalInBackground: false,
+  });
+
+  function trackStart(prev: Job | undefined, next: Job) {
     if (terminal(next)) {
-      delete state.startedAt[next.id];
+      delete startedAt[next.id];
     } else if (prev?.status === "queued" && next.status !== "queued") {
-      state.startedAt[next.id] = Math.floor(Date.now() / 1000);
+      startedAt[next.id] = Math.floor(Date.now() / 1000);
     }
-  };
-  const remember = (items: Job[], authoritative = false) =>
-    items.forEach((j) => {
-      const prev = state.byId[j.id];
-      if (!authoritative && isStaleActive(j, prev)) return;
+  }
+
+  function remember(items: Job[], authoritative = false) {
+    for (const j of items) {
+      const prev = byId[j.id];
+      if (!authoritative && isStaleActive(j, prev)) continue;
       trackStart(prev, j);
-      state.byId[j.id] = j;
-    });
+      byId[j.id] = j;
+    }
+  }
 
   function notifyTransition(prev: Job | undefined, next: Job) {
     if (!prev || terminal(prev) || !terminal(next)) return;
@@ -102,116 +136,154 @@ export function useJobs() {
     }
   }
 
-  async function req<T>(key: string, url: string): Promise<T | undefined> {
-    ctrls[key]?.abort();
-    const ctrl = (ctrls[key] = new AbortController());
-    try {
-      const data = await api<T>(url, { signal: ctrl.signal });
-      return ctrl === ctrls[key] ? data : undefined;
-    } catch (e) {
-      if (!isCancelled(e) && ctrl === ctrls[key]) state.error = errorText(e);
-      return undefined;
-    }
-  }
+  watch(
+    () => listQuery.data.value,
+    (page) => {
+      if (!page) return;
+      if (!page.jobs.length && cursors.value.length > 1) {
+        cursors.value = cursors.value.slice(0, -1);
+        return;
+      }
+      for (const j of page.jobs) notifyTransition(byId[j.id], j);
+      remember(page.jobs, true);
+      const terminalIds = new Set(
+        page.jobs.filter((j) => terminal(j)).map((j) => j.id),
+      );
+      if (terminalIds.size) {
+        queryClient.setQueryData<{ jobs: Job[] }>(ACTIVE_KEY, (cur) =>
+          cur ? { jobs: cur.jobs.filter((j) => !terminalIds.has(j.id)) } : cur,
+        );
+      }
+    },
+  );
 
-  async function fetchList(targetCursors?: (string | null)[]) {
-    if (targetCursors) pendingCursors = [...targetCursors];
-    const seq = ++listSeq;
-    state.loading = true;
-    const cursors = targetCursors ?? pendingCursors ?? state.cursors;
-    const q = new URLSearchParams();
-    if (state.phase !== "all") q.set("phase", state.phase);
-    const trimmed = state.search.trim();
-    if (trimmed) q.set("q", trimmed);
-    const cur = cursors.at(-1);
-    if (cur) q.set("cursor", cur);
-    const page = await req<JobPage>("list", `/api/jobs?${q}`);
-    if (seq !== listSeq) return;
-    state.loading = false;
-    if (!page) {
-      pendingCursors = null;
-      return;
-    }
-    if (!page.jobs.length && cursors.length > 1) {
-      return void fetchList(cursors.slice(0, -1));
-    }
-    pendingCursors = null;
-    state.cursors = [...cursors];
-    for (const j of page.jobs) notifyTransition(state.byId[j.id], j);
-    const terminalIds = new Set(
-      page.jobs.filter((j) => terminal(j)).map((j) => j.id),
-    );
-    if (
-      terminalIds.size &&
-      state.activeJobs.some((j) => terminalIds.has(j.id))
-    ) {
-      state.activeJobs = state.activeJobs.filter((j) => !terminalIds.has(j.id));
-    }
-    const merged = mergeLive(page.jobs);
-    state.jobs = merged;
-    state.total = page.total;
-    state.counts = page.counts ?? null;
-    state.next = page.next_cursor;
-    state.loaded = true;
-    state.error = "";
-    remember(merged, true);
-  }
+  watch(
+    () => activeQuery.data.value,
+    (res, prevRes) => {
+      if (!res) return;
+      const fresh = res.jobs.filter((j) => !isStaleActive(j, byId[j.id]));
+      remember(fresh);
+      const prev = prevRes?.jobs ?? [];
+      const live = new Map(fresh.map((j) => [j.id, j]));
+      const pageJobs = listQuery.data.value?.jobs ?? [];
+      const changed =
+        prev.some(
+          (j) => !live.has(j.id) || phase(j) !== phase(live.get(j.id)!),
+        ) ||
+        fresh.some((j) => !prev.some((o) => o.id === j.id)) ||
+        pageJobs.some((j) => !terminal(j) && !live.has(j.id));
+      if (changed) {
+        void queryClient.invalidateQueries({ queryKey: ["jobs", "list"] });
+      }
+    },
+  );
 
-  async function fetchActive(syncList = true) {
-    const res = await req<{ jobs: Job[] }>("active", "/api/jobs/active");
-    if (!res) return;
-    const prev = state.activeJobs;
-    const fresh = res.jobs.filter((j) => !isStaleActive(j, state.byId[j.id]));
-    state.activeJobs = fresh;
-    remember(fresh);
-    const live = new Map(fresh.map((j) => [j.id, j]));
-    const changed =
-      prev.some(
-        (j) => !live.has(j.id) || phase(j) !== phase(live.get(j.id)!),
-      ) ||
-      fresh.some((j) => !prev.some((o) => o.id === j.id)) ||
-      state.jobs.some((j) => !terminal(j) && !live.has(j.id));
-    state.jobs = mergeLive(state.jobs);
-    if (syncList && changed) void fetchList();
-  }
+  const activeJobs = computed(() =>
+    (activeQuery.data.value?.jobs ?? []).filter(
+      (j) => !isStaleActive(j, byId[j.id]),
+    ),
+  );
 
-  function schedulePoll() {
-    if (disposed) return;
-    if (timer) clearTimeout(timer);
-    const ms = state.error
-      ? 2500
-      : sseLive
-        ? state.active
-          ? 15000
-          : 30000
-        : state.active
-          ? 2500
-          : 10000;
-    timer = setTimeout(async () => {
-      if (!document.hidden)
-        await Promise.all([fetchActive(false), fetchList()]);
-      schedulePoll();
-    }, ms);
-  }
+  const jobs = computed(() => {
+    const items = listQuery.data.value?.jobs ?? [];
+    const live = new Map(activeJobs.value.map((j) => [j.id, j]));
+    return items.map((j) => {
+      const l = live.get(j.id);
+      if (!l || terminal(j) || isStaleActive(l, j)) return j;
+      return l;
+    });
+  });
+
+  const state = reactive({
+    get jobs() {
+      return jobs.value;
+    },
+    get activeJobs() {
+      return activeJobs.value;
+    },
+    byId,
+    get loaded() {
+      return listQuery.data.value !== undefined;
+    },
+    get loading() {
+      return listQuery.isFetching.value;
+    },
+    get error() {
+      if (listQuery.isError.value) return errorText(listQuery.error.value);
+      if (activeQuery.isError.value) return errorText(activeQuery.error.value);
+      return "";
+    },
+    get total() {
+      return listQuery.data.value?.total ?? 0;
+    },
+    get counts(): PhaseCounts | null {
+      return listQuery.data.value?.counts ?? null;
+    },
+    get phase() {
+      return phaseFilter.value;
+    },
+    set phase(v: Phase) {
+      phaseFilter.value = v;
+    },
+    get search() {
+      return searchInput.value;
+    },
+    set search(v: string) {
+      searchInput.value = v;
+    },
+    get sseState() {
+      return sseState.value;
+    },
+    get cursors() {
+      return cursors.value;
+    },
+    get next() {
+      return listQuery.data.value?.next_cursor ?? null;
+    },
+    get active() {
+      return activeJobs.value.length;
+    },
+    pending,
+    errors,
+    startedAt,
+  });
 
   async function refresh() {
-    await Promise.all([fetchActive(false), fetchList()]);
-    schedulePoll();
+    await Promise.all([activeQuery.refetch(), listQuery.refetch()]);
   }
 
   function setSearch(value: string) {
-    state.search = value;
-    pendingCursors = null;
-    state.cursors = [null];
-    state.next = null;
+    searchInput.value = value;
+    cursors.value = [null];
     if (searchTimer) clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => void fetchList(), 200);
+    searchTimer = setTimeout(() => {
+      debouncedSearch.value = value;
+    }, 200);
+  }
+
+  function upsertInCaches(job: Job) {
+    queryClient.setQueryData<{ jobs: Job[] }>(ACTIVE_KEY, (cur) => {
+      const list = cur?.jobs ?? [];
+      const filtered = list.filter((x) => x.id !== job.id);
+      return { jobs: terminal(job) ? filtered : [job, ...filtered] };
+    });
+    queryClient.setQueriesData<JobPage>(
+      { queryKey: ["jobs", "list"] },
+      (cur) => {
+        if (!cur) return cur;
+        const idx = cur.jobs.findIndex((x) => x.id === job.id);
+        if (idx < 0) return cur;
+        const next = [...cur.jobs];
+        next[idx] = job;
+        return { ...cur, jobs: next };
+      },
+    );
   }
 
   async function act(id: string, action: "retry" | "cancel" | "delete") {
-    if (state.pending[id]) return false;
-    state.pending[id] = true;
-    state.errors[id] = "";
+    if (pending[id]) return false;
+    pending[id] = true;
+    errors[id] = "";
     try {
       const res = await api<Job | null>(
         `/api/jobs/${id}${action === "delete" ? "" : `/${action}`}`,
@@ -220,42 +292,41 @@ export function useJobs() {
         },
       );
       if (action === "delete") {
-        delete state.byId[id];
-        delete state.startedAt[id];
+        delete byId[id];
+        delete startedAt[id];
+        queryClient.setQueryData<{ jobs: Job[] }>(ACTIVE_KEY, (cur) =>
+          cur ? { jobs: cur.jobs.filter((x) => x.id !== id) } : cur,
+        );
         toast.info(t("jobs.toastDeleted"));
       } else if (action === "retry") {
         if (res && typeof res === "object" && "id" in res) {
-          state.byId[id] = res;
-          delete state.startedAt[id];
-          state.activeJobs = [
-            res,
-            ...state.activeJobs.filter((x) => x.id !== res.id),
-          ];
-          const i = state.jobs.findIndex((x) => x.id === res.id);
-          if (i >= 0) state.jobs[i] = res;
+          byId[id] = res;
+          delete startedAt[id];
+          upsertInCaches(res);
         } else {
-          delete state.byId[id];
+          delete byId[id];
         }
         toast.info(t("jobs.toastRetried"));
       } else if (action === "cancel") {
         if (res && typeof res === "object" && "id" in res) {
-          state.byId[id] = res;
+          byId[id] = res;
+          upsertInCaches(res);
         }
         toast.info(t("jobs.toastCancelled"));
       }
       await refresh();
       return true;
     } catch (e) {
-      state.errors[id] = errorText(e);
+      errors[id] = errorText(e);
       return false;
     } finally {
-      state.pending[id] = false;
+      pending[id] = false;
     }
   }
 
   function connectSse() {
     if (disposed || typeof EventSource === "undefined") {
-      state.sseState = "polling";
+      sseState.value = "polling";
       return;
     }
     if (sse && sse.readyState !== EventSource.CLOSED) return;
@@ -270,69 +341,60 @@ export function useJobs() {
         if (sse !== next) return;
         const reconnected = hadSseDisconnect;
         hadSseDisconnect = false;
-        sseLive = true;
-        state.sseState = "live";
-        if (reconnected) void refresh();
-        else schedulePoll();
+        sseState.value = "live";
+        if (reconnected)
+          void queryClient.invalidateQueries({ queryKey: JOBS_KEY });
       });
       next.addEventListener("error", () => {
         if (sse !== next) return;
         hadSseDisconnect = true;
-        sseLive = false;
-        state.sseState = "polling";
-        schedulePoll();
+        sseState.value = "polling";
         if (next.readyState === EventSource.CLOSED && !disposed) {
           sse = null;
           sseReconnectTimer = setTimeout(() => connectSse(), 5000);
         }
       });
-      next.addEventListener("resync", () => void refresh());
+      next.addEventListener("resync", () => {
+        void queryClient.invalidateQueries({ queryKey: JOBS_KEY });
+      });
       next.addEventListener("job", (m) => {
         try {
           const ev = JSON.parse((m as MessageEvent).data);
           if (ev.type === "deleted") {
-            delete state.byId[ev.id];
-            delete state.startedAt[ev.id];
-            return void refresh();
+            delete byId[ev.id];
+            delete startedAt[ev.id];
+            void queryClient.invalidateQueries({ queryKey: JOBS_KEY });
+            return;
           }
           const job: Job = ev.job;
-          const prev = state.byId[job.id];
+          const prev = byId[job.id];
           notifyTransition(prev, job);
           remember([job], true);
-          state.activeJobs = terminal(job)
-            ? state.activeJobs.filter((x) => x.id !== job.id)
-            : [job, ...state.activeJobs.filter((x) => x.id !== job.id)];
-          const i = state.jobs.findIndex((x) => x.id === job.id);
-          if (i >= 0) state.jobs[i] = job;
-          if (!prev || phase(prev) !== phase(job) || terminal(job))
-            void fetchList();
+          upsertInCaches(job);
+          if (!prev || phase(prev) !== phase(job) || terminal(job)) {
+            void queryClient.invalidateQueries({ queryKey: ["jobs", "list"] });
+          }
         } catch {}
       });
     } catch {
-      sseLive = false;
-      state.sseState = "polling";
+      sseState.value = "polling";
     }
   }
 
   const onVis = () => {
-    if (!document.hidden) {
-      connectSse();
-      void refresh();
-    }
+    if (!document.hidden) connectSse();
   };
+
   onMounted(() => {
-    void refresh();
     document.addEventListener("visibilitychange", onVis);
     connectSse();
   });
 
   onUnmounted(() => {
     disposed = true;
-    if (timer) clearTimeout(timer);
     if (searchTimer) clearTimeout(searchTimer);
     if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
     document.removeEventListener("visibilitychange", onVis);
-    Object.values(ctrls).forEach((c) => c?.abort());
     sse?.close();
   });
 
@@ -345,34 +407,31 @@ export function useJobs() {
         clearTimeout(searchTimer);
         searchTimer = null;
       }
-      pendingCursors = null;
-      state.phase = "all";
-      state.search = "";
-      state.cursors = [null];
-      state.next = null;
+      phaseFilter.value = "all";
+      searchInput.value = "";
+      debouncedSearch.value = "";
+      cursors.value = [null];
       await refresh();
     },
     filter: (v: Phase) => {
-      if (state.phase !== v) {
+      if (phaseFilter.value !== v) {
         if (searchTimer) {
           clearTimeout(searchTimer);
           searchTimer = null;
         }
-        pendingCursors = null;
-        state.phase = v;
-        state.cursors = [null];
-        state.next = null;
-        void fetchList();
+        phaseFilter.value = v;
+        cursors.value = [null];
       }
     },
     next: () => {
-      if (state.next && !state.loading) {
-        void fetchList([...state.cursors, state.next]);
+      const nextCur = state.next;
+      if (nextCur && !state.loading) {
+        cursors.value = [...cursors.value, nextCur];
       }
     },
     previousPage: () => {
-      if (state.cursors.length > 1 && !state.loading) {
-        void fetchList(state.cursors.slice(0, -1));
+      if (cursors.value.length > 1 && !state.loading) {
+        cursors.value = cursors.value.slice(0, -1);
       }
     },
     act,

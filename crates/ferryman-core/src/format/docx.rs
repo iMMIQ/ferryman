@@ -1,41 +1,44 @@
-//! DOCX backend (`.docx`) — OOXML ZIP + `word/document.xml` source-range editing.
+//! DOCX backend (`.docx`) — OOXML ZIP + `quick-xml` namespace-aware event-stream rewriting.
 
 use crate::archive::ZipDoc;
 use crate::format::{
-    Document, OutputMode, Segment, SegmentId, apply_edits, distribute_graphemes, xml_escape,
+    Document, OutputMode, Segment, SegmentId, distribute_graphemes, strip_xml_forbidden,
 };
 use anyhow::{Context, Result, anyhow};
+use quick_xml::NsReader;
+use quick_xml::Writer;
+use quick_xml::events::{BytesEnd, BytesRef, BytesStart, BytesText, Event};
+use quick_xml::name::{Namespace, QName, ResolveResult};
 use std::collections::HashMap;
-use std::ops::Range;
 use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+
+struct TextRun {
+    start_idx: usize,
+    end_idx: usize,
+    weight: usize,
+}
 
 struct ParChunk {
     text: String,
     runs: Vec<TextRun>,
-    controls: Vec<Range<usize>>,
-    break_start: Option<usize>,
+    controls: Vec<(usize, usize)>,
+    break_idx: Option<usize>,
 }
 
 struct Par {
-    range: Range<usize>,
-    end_tag_start: Option<usize>,
+    end_idx: Option<usize>,
     has_sect_pr: bool,
     chunks: Vec<ParChunk>,
 }
 
-struct TextRun {
-    range: Range<usize>,
-    opening: String,
-    name: String,
-    weight: usize,
-}
-
 struct DocxPart {
     entry_idx: usize,
-    xml: String,
+    has_bom: bool,
+    events: Vec<Event<'static>>,
     paragraphs: Vec<Par>,
 }
 
@@ -141,6 +144,258 @@ fn normalize_zip_rel(base_dir: &str, target: &str) -> String {
     parts.join("/")
 }
 
+fn is_w(ns: &ResolveResult<'_>, qname: QName<'_>, local: &str) -> bool {
+    matches!(ns, ResolveResult::Bound(Namespace(W_NS))) && qname.local_name().as_ref() == local
+}
+
+fn decode_general_ref(r: &BytesRef<'_>) -> String {
+    if let Ok(Some(ch)) = r.resolve_char_ref() {
+        return ch.to_string();
+    }
+    let entity = format!("&{};", &**r);
+    html_escape::decode_html_entities(&entity).into_owned()
+}
+
+struct OpenRun {
+    start_idx: usize,
+    text: String,
+}
+
+struct OpenPar {
+    par_idx: usize,
+    in_ppr_depth: usize,
+    suppress_depth: usize,
+    in_t_depth: usize,
+    open_run: Option<OpenRun>,
+    open_control: Option<usize>,
+}
+
+fn parse_part(entry_idx: usize, raw_xml: &str) -> Result<DocxPart> {
+    let (has_bom, xml) = match raw_xml.strip_prefix('\u{FEFF}') {
+        Some(stripped) => (true, stripped),
+        None => (false, raw_xml),
+    };
+    let mut reader = NsReader::from_str(xml);
+    let mut events = Vec::new();
+    let mut paragraphs: Vec<Par> = Vec::new();
+    let mut p_stack: Vec<OpenPar> = Vec::new();
+    let mut deleted_depth: usize = 0;
+
+    loop {
+        let (ns, event) = reader
+            .read_resolved_event()
+            .context("parse WordprocessingML XML")?;
+        if matches!(event, Event::Eof) {
+            break;
+        }
+        let ev_idx = events.len();
+        match &event {
+            Event::Start(e) => {
+                let q = e.name();
+                if is_w(&ns, q, "del") || is_w(&ns, q, "moveFrom") {
+                    deleted_depth += 1;
+                    if let Some(top) = p_stack.last_mut() {
+                        top.suppress_depth += 1;
+                    }
+                } else if is_w(&ns, q, "p") {
+                    let par_idx = paragraphs.len();
+                    paragraphs.push(Par {
+                        end_idx: None,
+                        has_sect_pr: false,
+                        chunks: vec![ParChunk {
+                            text: String::new(),
+                            runs: Vec::new(),
+                            controls: Vec::new(),
+                            break_idx: None,
+                        }],
+                    });
+                    p_stack.push(OpenPar {
+                        par_idx,
+                        in_ppr_depth: 0,
+                        suppress_depth: usize::from(deleted_depth > 0),
+                        in_t_depth: 0,
+                        open_run: None,
+                        open_control: None,
+                    });
+                } else if let Some(top) = p_stack.last_mut() {
+                    if is_w(&ns, q, "pPr") {
+                        top.in_ppr_depth += 1;
+                        top.suppress_depth += 1;
+                    } else if is_w(&ns, q, "rPr") {
+                        top.suppress_depth += 1;
+                    } else if top.in_ppr_depth > 0 && is_w(&ns, q, "sectPr") {
+                        paragraphs[top.par_idx].has_sect_pr = true;
+                    } else if top.suppress_depth == 0 {
+                        if is_w(&ns, q, "t") {
+                            if top.in_t_depth == 0 {
+                                top.open_run = Some(OpenRun {
+                                    start_idx: ev_idx,
+                                    text: String::new(),
+                                });
+                            }
+                            top.in_t_depth += 1;
+                        } else if top.in_t_depth == 0 {
+                            if is_w(&ns, q, "tab") {
+                                let cur = paragraphs[top.par_idx].chunks.last_mut().unwrap();
+                                cur.text.push('\t');
+                                top.open_control = Some(ev_idx);
+                            } else if is_w(&ns, q, "br") || is_w(&ns, q, "cr") {
+                                handle_break(
+                                    &reader,
+                                    e,
+                                    ev_idx,
+                                    &mut paragraphs[top.par_idx],
+                                    top,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Event::Empty(e) => {
+                let q = e.name();
+                if let Some(top) = p_stack.last_mut() {
+                    if top.in_ppr_depth > 0 && is_w(&ns, q, "sectPr") {
+                        paragraphs[top.par_idx].has_sect_pr = true;
+                    } else if top.suppress_depth == 0 && top.in_t_depth == 0 {
+                        if is_w(&ns, q, "tab") {
+                            let cur = paragraphs[top.par_idx].chunks.last_mut().unwrap();
+                            cur.text.push('\t');
+                            cur.controls.push((ev_idx, ev_idx));
+                        } else if is_w(&ns, q, "br") || is_w(&ns, q, "cr") {
+                            handle_break(
+                                &reader,
+                                e,
+                                ev_idx,
+                                &mut paragraphs[top.par_idx],
+                                top,
+                                true,
+                            );
+                        }
+                    }
+                }
+            }
+            Event::Text(t) => {
+                if let Some(top) = p_stack.last_mut()
+                    && top.suppress_depth == 0
+                    && top.in_t_depth == 1
+                    && let Some(run) = top.open_run.as_mut()
+                {
+                    run.text.push_str(&t.xml10_content());
+                }
+            }
+            Event::CData(c) => {
+                if let Some(top) = p_stack.last_mut()
+                    && top.suppress_depth == 0
+                    && top.in_t_depth == 1
+                    && let Some(run) = top.open_run.as_mut()
+                {
+                    run.text.push_str(&c.xml10_content());
+                }
+            }
+            Event::GeneralRef(r) => {
+                if let Some(top) = p_stack.last_mut()
+                    && top.suppress_depth == 0
+                    && top.in_t_depth == 1
+                    && let Some(run) = top.open_run.as_mut()
+                {
+                    run.text.push_str(&decode_general_ref(r));
+                }
+            }
+            Event::End(e) => {
+                let q = e.name();
+                if is_w(&ns, q, "del") || is_w(&ns, q, "moveFrom") {
+                    deleted_depth = deleted_depth.saturating_sub(1);
+                    if let Some(top) = p_stack.last_mut() {
+                        top.suppress_depth = top.suppress_depth.saturating_sub(1);
+                    }
+                } else if is_w(&ns, q, "p") {
+                    if let Some(frame) = p_stack.pop() {
+                        paragraphs[frame.par_idx].end_idx = Some(ev_idx);
+                    }
+                } else if let Some(top) = p_stack.last_mut() {
+                    if is_w(&ns, q, "pPr") {
+                        top.in_ppr_depth = top.in_ppr_depth.saturating_sub(1);
+                        top.suppress_depth = top.suppress_depth.saturating_sub(1);
+                    } else if is_w(&ns, q, "rPr") {
+                        top.suppress_depth = top.suppress_depth.saturating_sub(1);
+                    } else if top.suppress_depth == 0 {
+                        if is_w(&ns, q, "t") && top.in_t_depth > 0 {
+                            top.in_t_depth -= 1;
+                            if top.in_t_depth == 0
+                                && let Some(run) = top.open_run.take()
+                                && !run.text.is_empty()
+                            {
+                                let cur = paragraphs[top.par_idx].chunks.last_mut().unwrap();
+                                cur.text.push_str(&run.text);
+                                cur.runs.push(TextRun {
+                                    start_idx: run.start_idx,
+                                    end_idx: ev_idx,
+                                    weight: run.text.graphemes(true).count(),
+                                });
+                            }
+                        } else if (is_w(&ns, q, "tab") || is_w(&ns, q, "br") || is_w(&ns, q, "cr"))
+                            && let Some(start_idx) = top.open_control.take()
+                        {
+                            let cur = paragraphs[top.par_idx].chunks.last_mut().unwrap();
+                            cur.controls.push((start_idx, ev_idx));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        events.push(event.into_owned());
+    }
+
+    Ok(DocxPart {
+        entry_idx,
+        has_bom,
+        events,
+        paragraphs,
+    })
+}
+
+fn handle_break(
+    reader: &NsReader<&[u8]>,
+    e: &BytesStart<'_>,
+    ev_idx: usize,
+    par: &mut Par,
+    top: &mut OpenPar,
+    is_empty: bool,
+) {
+    let break_type = e.attributes().flatten().find_map(|a| {
+        let (ans, local) = reader.resolver().resolve_attribute(a.key);
+        if matches!(ans, ResolveResult::Bound(Namespace(W_NS))) && local.as_ref() == "type" {
+            a.normalized_value(quick_xml::XmlVersion::default())
+                .ok()
+                .map(|v| v.into_owned())
+        } else {
+            None
+        }
+    });
+    let cur = par.chunks.last_mut().unwrap();
+    if break_type.as_deref().is_none_or(|k| k == "textWrapping") {
+        cur.text.push('\n');
+        if is_empty {
+            cur.controls.push((ev_idx, ev_idx));
+        } else {
+            top.open_control = Some(ev_idx);
+        }
+    } else {
+        // Preserve page/column breaks intact and split runs into independent chunks
+        // so Replace and Bilingual modes keep text on its original page/column.
+        cur.break_idx = Some(ev_idx);
+        par.chunks.push(ParChunk {
+            text: String::new(),
+            runs: Vec::new(),
+            controls: Vec::new(),
+            break_idx: None,
+        });
+    }
+}
+
 impl DocxDoc {
     pub fn open(path: &Path) -> Result<Self> {
         let zip = ZipDoc::load(path)?;
@@ -149,20 +404,16 @@ impl DocxDoc {
         let mut seg_index = Vec::new();
         for entry_idx in part_indices {
             let xml = String::from_utf8_lossy(&zip.entries[entry_idx].data).into_owned();
-            let paragraphs = parse_paragraphs(&xml)?;
+            let part = parse_part(entry_idx, &xml)?;
             let part_i = parts.len();
-            for (p_i, par) in paragraphs.iter().enumerate() {
+            for (p_i, par) in part.paragraphs.iter().enumerate() {
                 for (c_i, chunk) in par.chunks.iter().enumerate() {
                     if !chunk.text.trim().is_empty() {
                         seg_index.push((part_i, p_i, c_i));
                     }
                 }
             }
-            parts.push(DocxPart {
-                entry_idx,
-                xml,
-                paragraphs,
-            });
+            parts.push(part);
         }
         Ok(Self {
             parts,
@@ -172,160 +423,59 @@ impl DocxDoc {
     }
 }
 
-fn parse_paragraphs(xml: &str) -> Result<Vec<Par>> {
-    let doc = roxmltree::Document::parse(xml).context("parse document.xml")?;
-    let mut paragraphs = Vec::new();
-    for node in doc
-        .descendants()
-        .filter(|n| n.is_element() && n.has_tag_name((W_NS, "p")))
-    {
-        let mut chunks = vec![ParChunk {
-            text: String::new(),
-            runs: Vec::new(),
-            controls: Vec::new(),
-            break_start: None,
-        }];
-        let has_sect_pr = node
-            .children()
-            .find(|c| c.is_element() && c.has_tag_name((W_NS, "pPr")))
-            .is_some_and(|ppr| {
-                ppr.children()
-                    .any(|c| c.is_element() && c.has_tag_name((W_NS, "sectPr")))
-            });
-        for t in node.descendants().filter(|n| n.is_element()) {
-            if t.ancestors().skip(1).find(|n| n.has_tag_name((W_NS, "p"))) != Some(node) {
-                continue;
-            }
-            if t.ancestors().skip(1).take_while(|a| *a != node).any(|a| {
-                a.has_tag_name((W_NS, "pPr"))
-                    || a.has_tag_name((W_NS, "rPr"))
-                    || a.has_tag_name((W_NS, "t"))
-                    || a.has_tag_name((W_NS, "del"))
-                    || a.has_tag_name((W_NS, "moveFrom"))
-            }) {
-                continue;
-            }
-            let cur = chunks.last_mut().unwrap();
-            if t.has_tag_name((W_NS, "t")) {
-                let value: String = t
-                    .children()
-                    .filter(|c| c.is_text())
-                    .filter_map(|c| c.text())
-                    .collect();
-                cur.text.push_str(&value);
-                if !value.is_empty() {
-                    cur.runs.push(text_run(xml, t, &value));
-                }
-            } else if t.has_tag_name((W_NS, "tab")) {
-                cur.text.push('\t');
-                cur.controls.push(t.range());
-            } else if t.has_tag_name((W_NS, "br")) || t.has_tag_name((W_NS, "cr")) {
-                if t.attribute((W_NS, "type"))
-                    .is_none_or(|kind| kind == "textWrapping")
-                {
-                    cur.text.push('\n');
-                    cur.controls.push(t.range());
-                } else {
-                    // Preserve page/column breaks intact and split runs into independent chunks
-                    // so Replace and Bilingual modes keep text on its original page/column.
-                    cur.break_start = Some(t.range().start);
-                    chunks.push(ParChunk {
-                        text: String::new(),
-                        runs: Vec::new(),
-                        controls: Vec::new(),
-                        break_start: None,
-                    });
-                }
-            }
+fn clone_start_with_space_preserve(orig: &BytesStart<'_>) -> Result<BytesStart<'static>> {
+    let name = orig.name().as_ref().to_owned();
+    let mut start = BytesStart::new(name);
+    for attr in orig.attributes() {
+        let attr = attr.context("parse XML attribute")?;
+        let key = attr.key.as_ref();
+        let is_xml_space =
+            key == "xml:space" || (key.ends_with(":space") && key.starts_with(XML_NS));
+        if !is_xml_space {
+            start.push_attribute(attr);
         }
-        let range = node.range();
-        let end_tag_start = xml[range.clone()].rfind("</").map(|rel| range.start + rel);
-        paragraphs.push(Par {
-            range,
-            end_tag_start,
-            has_sect_pr,
-            chunks,
-        });
     }
-    Ok(paragraphs)
+    start.push_attribute(("xml:space", "preserve"));
+    Ok(start)
 }
 
-fn text_run(xml: &str, node: roxmltree::Node<'_, '_>, value: &str) -> TextRun {
-    let range = node.range();
-    let raw = &xml[range.clone()];
-    let name = raw[1..]
-        .split(|c: char| c.is_whitespace() || matches!(c, '>' | '/'))
-        .next()
-        .unwrap()
-        .to_owned();
-    let mut quote = None;
-    let end = raw
-        .bytes()
-        .enumerate()
-        .find_map(|(i, b)| match (quote, b) {
-            (Some(q), b) if b == q => {
-                quote = None;
-                None
-            }
-            (None, b'\'' | b'"') => {
-                quote = Some(b);
-                None
-            }
-            (None, b'>') => Some(i + 1),
-            _ => None,
-        })
-        .expect("parsed XML element has '>'");
-    let mut opening = raw[..end].to_owned();
-    if let Some(space) = node.attributes().find(|a| {
-        a.namespace() == Some("http://www.w3.org/XML/1998/namespace") && a.name() == "space"
-    }) {
-        let vr = space.range_value();
-        opening.replace_range(vr.start - range.start..vr.end - range.start, "preserve");
-    } else {
-        opening.insert_str(opening.len() - 1, " xml:space=\"preserve\"");
-    }
-    TextRun {
-        range,
-        opening,
-        name,
-        weight: value.graphemes(true).count(),
-    }
-}
-
-fn translated_run(run: &TextRun, text: &str) -> String {
-    let mut out = run.opening.clone();
+fn write_translated_run(
+    writer: &mut Writer<Vec<u8>>,
+    orig_start: &BytesStart<'_>,
+    text: &str,
+) -> Result<()> {
+    let open = clone_start_with_space_preserve(orig_start)?;
+    let close_name = open.name().as_ref().to_owned();
+    let close = BytesEnd::new(close_name);
     if text.is_empty() {
-        out.push_str(&format!("</{}>", run.name));
-        return out;
+        writer.write_event(Event::Start(open))?;
+        writer.write_event(Event::End(close))?;
+        return Ok(());
     }
-    for (idx, part) in text.split_inclusive(['\n', '\t']).enumerate() {
-        if idx > 0 {
-            out.push_str(&run.opening);
-        }
+    for part in text.split_inclusive(['\n', '\t']) {
         let ctrl = part.chars().last().filter(|c| matches!(c, '\n' | '\t'));
         let body = if ctrl.is_some() {
             &part[..part.len() - 1]
         } else {
             part
         };
-        out.push_str(&xml_escape(body));
-        out.push_str(&format!("</{}>", run.name));
+        let clean = strip_xml_forbidden(body);
+        writer.write_event(Event::Start(open.clone()))?;
+        if !clean.is_empty() {
+            writer.write_event(Event::Text(BytesText::new(&clean)))?;
+        }
+        writer.write_event(Event::End(close.clone()))?;
         if let Some(c) = ctrl {
-            let tag = if c == '\n' { "br" } else { "tab" };
-            out.push_str(&format!("<w:{tag} xmlns:w=\"{W_NS}\"/>"));
+            let mut empty = BytesStart::new(if c == '\n' { "w:br" } else { "w:tab" });
+            empty.push_attribute(("xmlns:w", W_NS));
+            writer.write_event(Event::Empty(empty))?;
         }
     }
-    out
+    Ok(())
 }
 
-fn bilingual_content_ns(text: &str, with_ns: bool) -> String {
+fn push_bilingual_content(out: &mut Vec<Event<'static>>, text: &str, with_ns: bool) {
     let norm = text.replace("\r\n", "\n").replace('\r', "\n");
-    let ns = if with_ns {
-        format!(" xmlns:w=\"{W_NS}\"")
-    } else {
-        String::new()
-    };
-    let mut out = String::new();
     for part in norm.split_inclusive(['\n', '\t']) {
         let ctrl = part.chars().last().filter(|c| matches!(c, '\n' | '\t'));
         let body = if ctrl.is_some() {
@@ -333,21 +483,67 @@ fn bilingual_content_ns(text: &str, with_ns: bool) -> String {
         } else {
             part
         };
-        if !body.is_empty() {
-            out.push_str(&format!("<w:t{ns} xml:space=\"preserve\">"));
-            out.push_str(&xml_escape(body));
-            out.push_str("</w:t>");
+        let clean = strip_xml_forbidden(body);
+        if !clean.is_empty() {
+            let mut t_start = BytesStart::new("w:t");
+            if with_ns {
+                t_start.push_attribute(("xmlns:w", W_NS));
+            }
+            t_start.push_attribute(("xml:space", "preserve"));
+            out.push(Event::Start(t_start));
+            out.push(Event::Text(BytesText::new(&clean).into_owned()));
+            out.push(Event::End(BytesEnd::new("w:t")));
         }
         if let Some(c) = ctrl {
-            let tag = if c == '\n' { "br" } else { "tab" };
-            out.push_str(&format!("<w:{tag}{ns}/>"));
+            let mut empty = BytesStart::new(if c == '\n' { "w:br" } else { "w:tab" });
+            if with_ns {
+                empty.push_attribute(("xmlns:w", W_NS));
+            }
+            out.push(Event::Empty(empty));
         }
     }
+}
+
+fn push_bilingual_rpr(out: &mut Vec<Event<'static>>) {
+    out.push(Event::Start(BytesStart::new("w:rPr")));
+    let mut color = BytesStart::new("w:color");
+    color.push_attribute(("w:val", "6A6A9A"));
+    out.push(Event::Empty(color));
+    out.push(Event::Empty(BytesStart::new("w:i")));
+    let mut sz = BytesStart::new("w:sz");
+    sz.push_attribute(("w:val", "21"));
+    out.push(Event::Empty(sz));
+    out.push(Event::End(BytesEnd::new("w:rPr")));
+}
+
+fn build_bilingual_inline_run(text: &str) -> Vec<Event<'static>> {
+    let mut out = Vec::new();
+    let mut r = BytesStart::new("w:r");
+    r.push_attribute(("xmlns:w", W_NS));
+    out.push(Event::Start(r));
+    push_bilingual_rpr(&mut out);
+    out.push(Event::Empty(BytesStart::new("w:br")));
+    push_bilingual_content(&mut out, text, false);
+    out.push(Event::End(BytesEnd::new("w:r")));
     out
 }
 
-fn bilingual_content(text: &str) -> String {
-    bilingual_content_ns(text, false)
+fn build_bilingual_paragraph(text: &str) -> Vec<Event<'static>> {
+    let mut out = Vec::new();
+    let mut p = BytesStart::new("w:p");
+    p.push_attribute(("xmlns:w", W_NS));
+    out.push(Event::Start(p));
+    out.push(Event::Start(BytesStart::new("w:pPr")));
+    let mut spacing = BytesStart::new("w:spacing");
+    spacing.push_attribute(("w:after", "160"));
+    out.push(Event::Empty(spacing));
+    out.push(Event::End(BytesEnd::new("w:pPr")));
+    out.push(Event::Start(BytesStart::new("w:r")));
+    push_bilingual_rpr(&mut out);
+    push_bilingual_content(&mut out, text, false);
+    out.push(Event::End(BytesEnd::new("w:r")));
+    out.push(Event::End(BytesEnd::new("w:p")));
+    out
 }
 
 impl Document for DocxDoc {
@@ -385,75 +581,102 @@ impl Document for DocxDoc {
             if tr_map.is_empty() {
                 continue;
             }
-            let mut edits: Vec<(Range<usize>, String)> = Vec::new();
-            for (p_i, p) in part.paragraphs.iter().enumerate() {
-                match mode {
-                    OutputMode::Bilingual => {
+            let mut buf = Vec::new();
+            if part.has_bom {
+                buf.extend_from_slice("\u{FEFF}".as_bytes());
+            }
+            let mut writer = Writer::new(buf);
+
+            match mode {
+                OutputMode::Bilingual => {
+                    let mut before: HashMap<usize, Vec<Event<'static>>> = HashMap::new();
+                    let mut after: HashMap<usize, Vec<Event<'static>>> = HashMap::new();
+                    for (p_i, p) in part.paragraphs.iter().enumerate() {
                         let mut trailing_chunks = Vec::new();
                         for (c_i, chunk) in p.chunks.iter().enumerate() {
                             let Some(&text) = tr_map.get(&(p_i, c_i)) else {
                                 continue;
                             };
-                            if let Some(brk_pos) = chunk.break_start {
-                                edits.push((
-                                    brk_pos..brk_pos,
-                                    format!(
-                                        "<w:br xmlns:w=\"{W_NS}\"/>{}",
-                                        bilingual_content_ns(text, true)
-                                    ),
-                                ));
+                            if let Some(brk_idx) = chunk.break_idx {
+                                let ins = before.entry(brk_idx).or_default();
+                                let mut br = BytesStart::new("w:br");
+                                br.push_attribute(("xmlns:w", W_NS));
+                                ins.push(Event::Empty(br));
+                                push_bilingual_content(ins, text, true);
                             } else {
                                 trailing_chunks.push(text);
                             }
                         }
-                        if !trailing_chunks.is_empty() {
+                        if !trailing_chunks.is_empty()
+                            && let Some(end_idx) = p.end_idx
+                        {
                             let combined = trailing_chunks.join("\n");
-                            if p.has_sect_pr
-                                && let Some(end_pos) = p.end_tag_start
-                            {
-                                edits.push((
-                                    end_pos..end_pos,
-                                    format!(
-                                        "<w:r xmlns:w=\"{W_NS}\"><w:rPr><w:color w:val=\"6A6A9A\"/><w:i/><w:sz w:val=\"21\"/></w:rPr>\
-                                         <w:br/>{}</w:r>",
-                                        bilingual_content(&combined)
-                                    ),
-                                ));
+                            if p.has_sect_pr {
+                                before
+                                    .entry(end_idx)
+                                    .or_default()
+                                    .extend(build_bilingual_inline_run(&combined));
                             } else {
-                                edits.push((
-                                    p.range.end..p.range.end,
-                                    format!(
-                                        "<w:p xmlns:w=\"{W_NS}\"><w:pPr><w:spacing w:after=\"160\"/></w:pPr>\
-                                         <w:r><w:rPr><w:color w:val=\"6A6A9A\"/><w:i/><w:sz w:val=\"21\"/></w:rPr>\
-                                         {}</w:r></w:p>",
-                                        bilingual_content(&combined)
-                                    ),
-                                ));
+                                after
+                                    .entry(end_idx)
+                                    .or_default()
+                                    .extend(build_bilingual_paragraph(&combined));
                             }
                         }
                     }
-                    OutputMode::Replace => {
+                    for (idx, ev) in part.events.iter().enumerate() {
+                        if let Some(evs) = before.get(&idx) {
+                            for extra in evs {
+                                writer.write_event(extra.borrow())?;
+                            }
+                        }
+                        writer.write_event(ev.borrow())?;
+                        if let Some(evs) = after.get(&idx) {
+                            for extra in evs {
+                                writer.write_event(extra.borrow())?;
+                            }
+                        }
+                    }
+                }
+                OutputMode::Replace => {
+                    let mut run_repls: HashMap<usize, (usize, String)> = HashMap::new();
+                    let mut skip_ranges: HashMap<usize, usize> = HashMap::new();
+                    for (p_i, p) in part.paragraphs.iter().enumerate() {
                         for (c_i, chunk) in p.chunks.iter().enumerate() {
                             let Some(&text) = tr_map.get(&(p_i, c_i)) else {
                                 continue;
                             };
                             let norm = text.replace("\r\n", "\n").replace('\r', "\n");
                             let weights: Vec<usize> = chunk.runs.iter().map(|r| r.weight).collect();
-                            edits.extend(
-                                chunk
-                                    .runs
-                                    .iter()
-                                    .zip(distribute_graphemes(&norm, &weights))
-                                    .map(|(r, s)| (r.range.clone(), translated_run(r, s)))
-                                    .chain(
-                                        chunk.controls.iter().map(|r| (r.clone(), String::new())),
-                                    ),
-                            );
+                            for (run, piece) in
+                                chunk.runs.iter().zip(distribute_graphemes(&norm, &weights))
+                            {
+                                run_repls.insert(run.start_idx, (run.end_idx, piece.to_owned()));
+                            }
+                            for &(s, e) in &chunk.controls {
+                                skip_ranges.insert(s, e);
+                            }
                         }
+                    }
+                    let mut idx = 0;
+                    while idx < part.events.len() {
+                        if let Some((end_idx, piece)) = run_repls.get(&idx) {
+                            if let Event::Start(orig_start) = &part.events[idx] {
+                                write_translated_run(&mut writer, orig_start, piece)?;
+                            }
+                            idx = end_idx + 1;
+                            continue;
+                        }
+                        if let Some(&end_idx) = skip_ranges.get(&idx) {
+                            idx = end_idx + 1;
+                            continue;
+                        }
+                        writer.write_event(part.events[idx].borrow())?;
+                        idx += 1;
                     }
                 }
             }
-            overrides.insert(part.entry_idx, apply_edits(&part.xml, edits).into_bytes());
+            overrides.insert(part.entry_idx, writer.into_inner());
         }
         self.zip.write_with_overrides(out, false, &overrides)
     }

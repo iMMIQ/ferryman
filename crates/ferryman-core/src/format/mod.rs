@@ -159,16 +159,20 @@ pub(crate) fn distribute_graphemes<'a>(translation: &'a str, weights: &[usize]) 
         .collect()
 }
 
-/// Escape text for XML/HTML element content and strip XML 1.0 forbidden controls/non-characters.
-pub(crate) fn xml_escape(s: &str) -> String {
-    let clean: String = s
-        .chars()
+/// Strip XML 1.0 forbidden control characters and non-characters.
+pub(crate) fn strip_xml_forbidden(s: &str) -> String {
+    s.chars()
         .filter(|&c| {
             let cp = c as u32;
             (cp >= 0x20 || matches!(c, '\t' | '\n' | '\r')) && !matches!(cp, 0xFFFE | 0xFFFF)
         })
-        .collect();
-    html_escape::encode_text(&clean).into_owned()
+        .collect()
+}
+
+/// Escape text for XML/HTML element content and strip XML 1.0 forbidden controls/non-characters.
+#[cfg(test)]
+pub(crate) fn xml_escape(s: &str) -> String {
+    html_escape::encode_text(&strip_xml_forbidden(s)).into_owned()
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 //! Background job scheduler, translation runner, and SHA-256 verified output saving.
 
+use super::coordinator::ClaimedJob;
 use super::storage::{ensure_safe_output_parent, file_sha256};
 use super::{AppState, JobEntry, JobStatus, MAX_ACTIVE_JOBS};
 use anyhow::{Context, Result, bail, ensure};
@@ -14,32 +15,18 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, warn};
 use uuid::Uuid;
 
-async fn mutate_emit(
-    state: &AppState,
-    id: Uuid,
-    f: impl FnOnce(&mut JobEntry) -> bool + Send + 'static,
-) -> Result<bool> {
-    let Some(updated) = state.store.mutate(id, f).await? else {
-        return Ok(false);
-    };
-    state.events.emit_updated(&updated.owner, &updated.record);
-    Ok(true)
-}
-
 pub(super) async fn job_worker(state: AppState, shutdown: CancellationToken) {
     let mut active = JoinSet::new();
-    let mut active_tasks: HashMap<tokio::task::Id, (Uuid, Option<PathBuf>)> = HashMap::new();
-    let mut run_seq = 0u64;
+    let mut active_tasks: HashMap<tokio::task::Id, (Uuid, u64, Option<PathBuf>)> = HashMap::new();
     loop {
         let mut claim_backoff = false;
         while !shutdown.is_cancelled() && active.len() < MAX_ACTIVE_JOBS {
             let busy: HashSet<PathBuf> = active_tasks
                 .values()
-                .filter_map(|(_, p)| p.clone())
+                .filter_map(|(_, _, p)| p.clone())
                 .collect();
-            let busy_ids: HashSet<Uuid> = state.running.lock().await.keys().copied().collect();
-            let entry = match state.store.claim_next(busy, busy_ids).await {
-                Ok(Some(e)) => e,
+            let claimed = match state.jobs.claim_next(busy).await {
+                Ok(Some(c)) => c,
                 Ok(None) => break,
                 Err(err) => {
                     warn!(%err, "claim_next failed; retrying after backoff");
@@ -47,112 +34,43 @@ pub(super) async fn job_worker(state: AppState, shutdown: CancellationToken) {
                     break;
                 }
             };
-            let (id, save_to, cancel) = (
-                entry.record.id,
-                entry.save_to.clone(),
-                CancellationToken::new(),
+            let (id, seq, save_to) = (
+                claimed.entry.record.id,
+                claimed.seq,
+                claimed.entry.save_to.clone(),
             );
-            run_seq = run_seq.wrapping_add(1);
-            let seq = run_seq;
-            let expected_run = entry.run_seq;
-            {
-                let jlock = state.job_lock(id).await;
-                let _jguard = jlock.lock().await;
-                {
-                    let mut running = state.running.lock().await;
-                    if running.contains_key(&id) {
-                        continue;
-                    }
-                    running.insert(id, (seq, cancel.clone()));
-                }
-                let check = state.store.get(entry.owner.clone(), id).await;
-                let still_starting = match check {
-                    Ok(Some(ref cur)) => {
-                        cur.record.status == JobStatus::StartingModel && cur.run_seq == expected_run
-                    }
-                    Ok(None) => false,
-                    Err(err) => {
-                        warn!(%id, %err, "failed to verify claimed job; releasing back to queue");
-                        let mut running = state.running.lock().await;
-                        if running.get(&id).is_some_and(|(s, _)| *s == seq) {
-                            running.remove(&id);
-                        }
-                        let _ = mutate_emit(&state, id, move |e| {
-                            if e.run_seq != expected_run
-                                || e.record.status != JobStatus::StartingModel
-                            {
-                                return false;
-                            }
-                            e.record.status = JobStatus::Queued;
-                            true
-                        })
-                        .await;
-                        claim_backoff = true;
-                        break;
-                    }
-                };
-                if !still_starting || cancel.is_cancelled() {
-                    let mut running = state.running.lock().await;
-                    if running.get(&id).is_some_and(|(s, _)| *s == seq) {
-                        running.remove(&id);
-                    }
-                    continue;
-                }
-                state.events.emit_updated(&entry.owner, &entry.record);
-            }
             let st = state.clone();
             let sd = shutdown.clone();
             let task = active.spawn(async move {
-                let output = entry.output.clone();
-                if let Err(err) = run_job(&st, entry, cancel, sd).await {
+                let output = claimed.entry.output.clone();
+                let expected_run = claimed.expected_run;
+                if let Err(err) = run_job(&st, &claimed, sd).await {
                     warn!(%id, %err, "job failed");
                     let avail = tokio::fs::metadata(&output)
                         .await
                         .is_ok_and(|m| m.is_file());
-                    let msg = format!("{err:#}");
-                    let _ = mutate_emit(&st, id, move |e| {
-                        if e.run_seq != expected_run || e.record.status == JobStatus::Queued {
-                            return false;
-                        }
-                        e.record.result_available = avail;
-                        if e.record.status != JobStatus::Cancelled {
-                            e.record.status = JobStatus::Failed;
-                            e.record.error = Some(msg);
-                        }
-                        true
-                    })
-                    .await;
+                    let _ = st
+                        .jobs
+                        .transition_failed(id, expected_run, format!("{err:#}"), avail)
+                        .await;
                 }
-                let mut running = st.running.lock().await;
-                if running.get(&id).is_some_and(|(s, _)| *s == seq) {
-                    running.remove(&id);
-                }
+                st.jobs.release_run(id, seq).await;
             });
-            active_tasks.insert(task.id(), (id, save_to));
+            active_tasks.insert(task.id(), (id, seq, save_to));
         }
         if shutdown.is_cancelled() && active.is_empty() {
             break;
         }
         tokio::select! {
             _ = shutdown.cancelled(), if !shutdown.is_cancelled() => {}
-            _ = state.notify.notified(), if !shutdown.is_cancelled() => {}
+            _ = state.jobs.notified(), if !shutdown.is_cancelled() => {}
             _ = tokio::time::sleep(Duration::from_secs(1)), if claim_backoff && !shutdown.is_cancelled() => {}
             res = active.join_next_with_id(), if !active.is_empty() => match res {
                 Some(Ok((tid, ()))) => { active_tasks.remove(&tid); }
                 Some(Err(e)) => {
                     warn!(%e, "job task panicked");
-                    if let Some((jid, _)) = active_tasks.remove(&e.id()) {
-                        state.running.lock().await.remove(&jid);
-                        let _ = mutate_emit(&state, jid, |entry| {
-                            if !entry.record.status.is_terminal() {
-                                entry.record.status = JobStatus::Failed;
-                                entry.record.error = Some("internal job worker error".into());
-                                true
-                            } else {
-                                false
-                            }
-                        })
-                        .await;
+                    if let Some((jid, seq, _)) = active_tasks.remove(&e.id()) {
+                        state.jobs.handle_worker_panic(jid, seq).await;
                     }
                 }
                 None => {}
@@ -161,28 +79,17 @@ pub(super) async fn job_worker(state: AppState, shutdown: CancellationToken) {
     }
 }
 
-async fn run_job(
-    state: &AppState,
-    entry: JobEntry,
-    cancel: CancellationToken,
-    shutdown: CancellationToken,
-) -> Result<()> {
+async fn run_job(state: &AppState, claim: &ClaimedJob, shutdown: CancellationToken) -> Result<()> {
+    let entry = &claim.entry;
     let id = entry.record.id;
-    let expected_run = entry.run_seq;
+    let cancel = &claim.cancel;
     let span = tracing::info_span!("job", %id, owner = %entry.owner);
     async move {
         if shutdown.is_cancelled() && !cancel.is_cancelled() {
             return Ok(());
         }
-        match state.store.get(entry.owner.clone(), id).await? {
-            Some(cur)
-                if cur.record.status == JobStatus::StartingModel && cur.run_seq == expected_run => {
-            }
-            Some(cur) if cur.record.status == JobStatus::Cancelled => {
-                state.events.emit_updated(&entry.owner, &cur.record);
-                return Ok(());
-            }
-            _ => return Ok(()),
+        if !state.jobs.verify_starting(claim).await? {
+            return Ok(());
         }
         let mut target = entry
             .record
@@ -195,15 +102,7 @@ async fn run_job(
         if shutdown.is_cancelled() && !cancel.is_cancelled() {
             return Ok(());
         }
-        if !mutate_emit(state, id, move |e| {
-            if e.run_seq != expected_run || e.record.status != JobStatus::StartingModel {
-                return false;
-            }
-            e.record.status = JobStatus::Translating;
-            true
-        })
-        .await?
-        {
+        if !state.jobs.transition_translating(claim).await? {
             return Ok(());
         }
         let limit_scope = if is_custom {
@@ -250,8 +149,18 @@ async fn run_job(
 
         let (tx, mut rx) = watch::channel(BatchProgress::default());
         let final_rx = tx.subscribe();
-        let (ps, po, mut pr) = (state.clone(), entry.owner.clone(), entry.record.clone());
-        pr.status = JobStatus::Translating;
+        let (p_coord, p_owner, mut p_rec) = (
+            state.jobs.clone(),
+            entry.owner.clone(),
+            entry.record.clone(),
+        );
+        let p_claim = ClaimedJob {
+            entry: entry.clone(),
+            cancel: cancel.clone(),
+            seq: claim.seq,
+            expected_run: claim.expected_run,
+        };
+        p_rec.status = JobStatus::Translating;
         let p_cancel = run_cancel.clone();
         let p_task = tokio::spawn(async move {
             let mut last_db = Instant::now();
@@ -274,28 +183,16 @@ async fn run_job(
                     break;
                 }
                 let p = rx.borrow_and_update().clone();
-                (pr.total, pr.completed, pr.translated, pr.failed_segments) =
-                    (p.total, p.completed, p.translated, p.failed);
-                ps.events.emit_updated(&po, &pr);
+                (
+                    p_rec.total,
+                    p_rec.completed,
+                    p_rec.translated,
+                    p_rec.failed_segments,
+                ) = (p.total, p.completed, p.translated, p.failed);
+                p_coord.emit_live_progress(&p_owner, &p_rec);
                 if last_db.elapsed() >= Duration::from_secs(3) {
                     last_db = Instant::now();
-                    let _ = ps
-                        .store
-                        .mutate(id, move |e| {
-                            if e.run_seq != expected_run
-                                || e.record.status != JobStatus::Translating
-                            {
-                                return false;
-                            }
-                            (
-                                e.record.total,
-                                e.record.completed,
-                                e.record.translated,
-                                e.record.failed_segments,
-                            ) = (p.total, p.completed, p.translated, p.failed);
-                            true
-                        })
-                        .await;
+                    let _ = p_coord.persist_progress(&p_claim, p).await;
                 }
             }
         });
@@ -323,28 +220,9 @@ async fn run_job(
         let last_progress = final_rx.borrow().clone();
 
         if shutdown.is_cancelled() && !cancel.is_cancelled() {
-            let _ = state
-                .store
-                .mutate(id, move |e| {
-                    if e.run_seq != expected_run || e.record.status != JobStatus::Translating {
-                        return false;
-                    }
-                    if last_progress.total > 0 {
-                        (
-                            e.record.total,
-                            e.record.completed,
-                            e.record.translated,
-                            e.record.failed_segments,
-                        ) = (
-                            last_progress.total,
-                            last_progress.completed,
-                            last_progress.translated,
-                            last_progress.failed,
-                        );
-                    }
-                    true
-                })
-                .await;
+            if last_progress.total > 0 {
+                let _ = state.jobs.persist_progress(claim, last_progress).await;
+            }
             return Ok(());
         }
 
@@ -352,88 +230,32 @@ async fn run_job(
             let avail = tokio::fs::metadata(&entry.output)
                 .await
                 .is_ok_and(|m| m.is_file());
-            mutate_emit(state, id, move |e| {
-                if e.run_seq != expected_run || e.record.status == JobStatus::Queued {
-                    return false;
-                }
-                e.record.status = JobStatus::Cancelled;
-                e.record.result_available = avail;
-                if last_progress.total > 0 {
-                    (
-                        e.record.total,
-                        e.record.completed,
-                        e.record.translated,
-                        e.record.failed_segments,
-                    ) = (
-                        last_progress.total,
-                        last_progress.completed,
-                        last_progress.translated,
-                        last_progress.failed,
-                    );
-                }
-                true
-            })
-            .await?;
+            state
+                .jobs
+                .transition_cancelled(claim, last_progress, avail)
+                .await?;
             return Ok(());
         }
         if !summary.failed_files.is_empty() {
             if last_progress.total > 0 {
-                let _ = state
-                    .store
-                    .mutate(id, move |e| {
-                        if e.run_seq != expected_run || e.record.status != JobStatus::Translating {
-                            return false;
-                        }
-                        (
-                            e.record.total,
-                            e.record.completed,
-                            e.record.translated,
-                            e.record.failed_segments,
-                        ) = (
-                            last_progress.total,
-                            last_progress.completed,
-                            last_progress.translated,
-                            last_progress.failed,
-                        );
-                        true
-                    })
-                    .await;
+                let _ = state.jobs.persist_progress(claim, last_progress).await;
             }
             bail!("{}", summary.failed_files[0].1);
         }
-        if !mutate_emit(state, id, move |e| {
-            if e.run_seq != expected_run || e.record.status != JobStatus::Translating {
-                return false;
-            }
-            e.record.status = JobStatus::Writing;
-            e.record.total = summary.translated + summary.failed;
-            e.record.completed = e.record.total;
-            e.record.translated = summary.translated;
-            e.record.failed_segments = summary.failed;
-            true
-        })
-        .await?
+        if !state
+            .jobs
+            .transition_writing(claim, summary.translated, summary.failed)
+            .await?
         {
             return Ok(());
         }
         if entry.save_to.is_some() {
-            save_job_result(&entry).await?;
+            save_job_result(entry).await?;
         }
-        mutate_emit(state, id, move |e| {
-            if e.run_seq != expected_run || e.record.status != JobStatus::Writing {
-                return false;
-            }
-            e.retry_base_hash = None;
-            e.record.status = JobStatus::Completed;
-            e.record.total = summary.translated + summary.failed;
-            e.record.completed = e.record.total;
-            e.record.translated = summary.translated;
-            e.record.failed_segments = summary.failed;
-            e.record.error = None;
-            e.record.result_available = true;
-            true
-        })
-        .await?;
+        state
+            .jobs
+            .transition_completed(claim, summary.translated, summary.failed)
+            .await?;
         Ok(())
     }
     .instrument(span)

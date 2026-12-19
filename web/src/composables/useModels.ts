@@ -1,75 +1,53 @@
-import { computed, reactive, onMounted, onUnmounted } from "vue";
-import { api, isCancelled, json } from "../lib/api";
+import { computed, reactive, watch, onUnmounted } from "vue";
+import { useQuery, useQueryClient } from "@tanstack/vue-query";
+import { api, json } from "../lib/api";
 import { errorText } from "../lib/format";
 import type { ModelsResponse } from "../lib/generated/ModelsResponse";
 import type { CustomModelRequest } from "../lib/generated/CustomModelRequest";
 import type { ProbeRequest } from "../lib/generated/ProbeRequest";
 import type { ProbeResponse } from "../lib/generated/ProbeResponse";
 
+export const MODELS_QUERY_KEY = ["models"] as const;
+
 export function useModels() {
+  const queryClient = useQueryClient();
+  let disposed = false;
+  let autoDiscoverNeeded = true;
+
+  const query = useQuery<ModelsResponse>({
+    queryKey: MODELS_QUERY_KEY,
+    queryFn: ({ signal }) => api<ModelsResponse>("/api/models", { signal }),
+    refetchInterval: (q) => (q.state.status === "error" ? 5000 : false),
+    refetchIntervalInBackground: false,
+  });
+
   const state = reactive({
-    data: null as ModelsResponse | null,
-    loaded: false,
-    connected: false,
-    loadError: "",
+    get data() {
+      return query.data.value ?? null;
+    },
+    get loaded() {
+      return query.isFetched.value;
+    },
+    get connected() {
+      return query.isSuccess.value && !query.isError.value;
+    },
+    get loadError() {
+      return query.isError.value ? errorText(query.error.value) : "";
+    },
     error: "",
     warnings: [] as string[],
     partial: false,
     pending: false,
   });
 
-  let retryTimer: ReturnType<typeof setTimeout> | null = null;
-  let loadCtrl: AbortController | null = null;
-  let loadSeq = 0;
-  let disposed = false;
-
-  const models = computed(() => state.data?.models ?? []);
+  const models = computed(() => query.data.value?.models ?? []);
   const discoveryEnabled = computed(
-    () => state.data?.discovery_enabled === true,
+    () => query.data.value?.discovery_enabled === true,
   );
 
-  function scheduleRetry() {
-    if (disposed || state.connected) return;
-    if (retryTimer) clearTimeout(retryTimer);
-    retryTimer = setTimeout(() => {
-      retryTimer = null;
-      if (!disposed && !state.connected && !document.hidden) {
-        void load().then((ok) => {
-          if (!disposed && ok && discoveryEnabled.value) void discover();
-        });
-      }
-    }, 5000);
-  }
-
   async function load(): Promise<boolean> {
-    const seq = ++loadSeq;
-    loadCtrl?.abort();
-    const ctrl = (loadCtrl = new AbortController());
-    try {
-      const data = await api<ModelsResponse>("/api/models", {
-        signal: ctrl.signal,
-      });
-      if (disposed || seq !== loadSeq) return false;
-      state.data = data;
-      state.connected = true;
-      state.loadError = "";
-      state.error = "";
-      if (retryTimer) {
-        clearTimeout(retryTimer);
-        retryTimer = null;
-      }
-      return true;
-    } catch (e) {
-      if (disposed || seq !== loadSeq || isCancelled(e)) return false;
-      state.connected = false;
-      state.loadError = errorText(e);
-      scheduleRetry();
-      return false;
-    } finally {
-      if (!disposed && seq === loadSeq) {
-        state.loaded = true;
-      }
-    }
+    const res = await query.refetch();
+    return !res.isError;
   }
 
   async function discover() {
@@ -96,25 +74,21 @@ export function useModels() {
     }
   }
 
-  const onVis = () => {
-    if (!document.hidden && !state.connected) {
-      void load().then((ok) => {
-        if (!disposed && ok && discoveryEnabled.value) void discover();
-      });
-    }
-  };
-
-  onMounted(async () => {
-    document.addEventListener("visibilitychange", onVis);
-    await load();
-    if (!disposed && state.connected && discoveryEnabled.value) void discover();
-  });
+  watch(
+    () => [state.connected, discoveryEnabled.value] as const,
+    ([connected, enabled]) => {
+      if (!connected) {
+        autoDiscoverNeeded = true;
+      } else if (enabled && autoDiscoverNeeded) {
+        autoDiscoverNeeded = false;
+        void discover();
+      }
+    },
+    { immediate: true },
+  );
 
   onUnmounted(() => {
     disposed = true;
-    loadCtrl?.abort();
-    if (retryTimer) clearTimeout(retryTimer);
-    document.removeEventListener("visibilitychange", onVis);
   });
 
   return {
@@ -126,11 +100,13 @@ export function useModels() {
     save: async (r: CustomModelRequest) => {
       await api("/api/models", json(r));
       state.error = "";
+      await queryClient.invalidateQueries({ queryKey: MODELS_QUERY_KEY });
       await load();
     },
     remove: async (id: string) => {
       await api(`/api/models/${encodeURIComponent(id)}`, { method: "DELETE" });
       state.error = "";
+      await queryClient.invalidateQueries({ queryKey: MODELS_QUERY_KEY });
       await load();
     },
     probe: (r: ProbeRequest) =>

@@ -1,10 +1,11 @@
 //! Job upload, mounted selection preview/create, pagination, cancel, retry, download, and delete.
 
+use super::coordinator::{DeleteOutcome, RetryError};
 use super::storage::{
     SaveStrategy, StorageKind, file_sha256, path_for_api, resolve_storage_path,
     verify_safe_existing_parent,
 };
-use super::store::{CancelOutcome, InsertBatchError, JobCursor, RetryJobOutcome};
+use super::store::{CancelOutcome, InsertBatchError, JobCursor};
 use super::{
     AppError, AppResult, AppState, DEFAULT_JOB_PAGE_SIZE, JobEntry, JobRecord, JobStatus,
     MAX_DIRECTORY_DEPTH, MAX_DIRECTORY_FILES, MAX_DIRECTORY_VISITS, MAX_JOB_PAGE_SIZE,
@@ -27,7 +28,6 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tokio_util::io::ReaderStream;
-use tracing::warn;
 use uuid::Uuid;
 
 #[derive(Deserialize, Serialize)]
@@ -297,7 +297,7 @@ pub(super) async fn list_jobs(
         .clamp(1, MAX_JOB_PAGE_SIZE);
     let query = q.q.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let page = s
-        .store
+        .jobs
         .list_page(id.owner, q.phase, query, cursor, lim)
         .await?;
     let next_cursor = page
@@ -314,7 +314,7 @@ pub(super) async fn list_jobs(
 
 pub(super) async fn list_active_jobs(State(s): State<AppState>, id: UserIdentity) -> AppResult {
     Ok(Json(ActiveJobsResponse {
-        jobs: s.store.list_active(id.owner).await?,
+        jobs: s.jobs.list_active(id.owner).await?,
     })
     .into_response())
 }
@@ -324,7 +324,7 @@ pub(super) async fn create_job(
     id: UserIdentity,
     mut mp: Multipart,
 ) -> AppResult {
-    if s.store.count_active(id.owner.clone()).await? >= MAX_USER_NONTERMINAL_JOBS {
+    if s.jobs.count_active(id.owner.clone()).await? >= MAX_USER_NONTERMINAL_JOBS {
         return Err(AppError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "too many queued or active jobs",
@@ -501,13 +501,16 @@ pub(super) async fn create_job(
     tokio::fs::rename(&upload, &entry.input)
         .await
         .map_err(AppError::internal)?;
-    s.store
-        .insert_batch(vec![entry.clone()], MAX_USER_NONTERMINAL_JOBS, None)
+    s.jobs
+        .enqueue_batch(
+            &entry.owner,
+            vec![entry.clone()],
+            MAX_USER_NONTERMINAL_JOBS,
+            None,
+        )
         .await
         .map_err(map_insert_err)?;
     guard.commit();
-    s.events.emit_updated(&entry.owner, &entry.record);
-    s.notify.notify_one();
     Ok((StatusCode::CREATED, Json(entry.record)).into_response())
 }
 
@@ -554,7 +557,7 @@ async fn directory_jobs(
             let g = gate.lock().await;
             if let Some(rid) = req.request_id
                 && let Some(resp) = s
-                    .store
+                    .jobs
                     .submission(id.owner.clone(), rid, payload.clone())
                     .await
                     .map_err(AppError::conflict)?
@@ -734,7 +737,7 @@ async fn directory_jobs(
         }
     }
     let eligible_count = planned.len();
-    if s.store
+    if s.jobs
         .count_active(id.owner.clone())
         .await?
         .saturating_add(eligible_count)
@@ -808,19 +811,11 @@ async fn directory_jobs(
     let receipt = req
         .request_id
         .map(|rid| (id.owner.clone(), rid, payload, body.clone()));
-    s.store
-        .insert_batch(jobs.clone(), MAX_USER_NONTERMINAL_JOBS, receipt)
+    s.jobs
+        .enqueue_batch(&id.owner, jobs, MAX_USER_NONTERMINAL_JOBS, receipt)
         .await
         .map_err(map_insert_err)?;
     guard.commit();
-    if jobs.len() > 64 {
-        s.events.emit_resync(&id.owner);
-    } else {
-        for e in &jobs {
-            s.events.emit_updated(&e.owner, &e.record);
-        }
-    }
-    s.notify.notify_waiters();
     Ok(json_created(body))
 }
 
@@ -830,7 +825,7 @@ pub(super) async fn get_job(
     Path(jid): Path<Uuid>,
 ) -> AppResult {
     let e = s
-        .store
+        .jobs
         .get(id.owner, jid)
         .await?
         .ok_or_else(|| AppError::not_found("job not found"))?;
@@ -842,20 +837,12 @@ pub(super) async fn cancel_job(
     id: UserIdentity,
     Path(jid): Path<Uuid>,
 ) -> AppResult {
-    let jlock = s.job_lock(jid).await;
-    let _jguard = jlock.lock().await;
-    match s.store.cancel(id.owner.clone(), jid).await? {
+    match s.jobs.cancel(id.owner, jid).await? {
         CancelOutcome::NotFound => Err(AppError::not_found("job not found")),
         CancelOutcome::Writing => Err(AppError::conflict(
             "结果正在保存，已无法取消，请等待保存完成",
         )),
-        CancelOutcome::Done(job) => {
-            if let Some((_, tok)) = s.running.lock().await.get(&jid) {
-                tok.cancel();
-            }
-            s.events.emit_updated(&id.owner, &job);
-            Ok(Json(*job).into_response())
-        }
+        CancelOutcome::Done(job) => Ok(Json(*job).into_response()),
     }
 }
 
@@ -864,55 +851,28 @@ pub(super) async fn retry_job(
     id: UserIdentity,
     Path(jid): Path<Uuid>,
 ) -> AppResult {
-    let existing = {
-        let jlock = s.job_lock(jid).await;
-        let _jguard = jlock.lock().await;
-        if s.running.lock().await.contains_key(&jid) {
-            return Err(AppError::conflict("任务仍在运行或停止中，请稍后重试"));
-        }
-        let existing = s
-            .store
-            .get(id.owner.clone(), jid)
-            .await?
-            .ok_or_else(|| AppError::not_found("job not found"))?;
-        let retryable = matches!(
-            existing.record.status,
-            JobStatus::Failed | JobStatus::Cancelled
-        ) || (existing.record.status == JobStatus::Completed
-            && existing.record.failed_segments > 0);
-        if !retryable {
-            return Err(AppError::conflict(
-                "only failed, cancelled or partially completed jobs can be retried",
-            ));
-        }
-        existing
-    };
-    let hash = compute_retry_base_hash(&existing)
-        .await
-        .map_err(AppError::conflict)?;
-    let jlock = s.job_lock(jid).await;
-    let _jguard = jlock.lock().await;
-    if s.running.lock().await.contains_key(&jid) {
-        return Err(AppError::conflict("任务仍在运行或停止中，请稍后重试"));
-    }
     match s
-        .store
-        .retry_incomplete(id.owner, jid, MAX_USER_NONTERMINAL_JOBS, hash)
-        .await?
+        .jobs
+        .retry(
+            id.owner,
+            jid,
+            MAX_USER_NONTERMINAL_JOBS,
+            |existing| async move { compute_retry_base_hash(&existing).await },
+        )
+        .await
     {
-        RetryJobOutcome::Retried(e) => {
-            s.events.emit_updated(&e.owner, &e.record);
-            s.notify.notify_one();
-            Ok(Json(e.record).into_response())
-        }
-        RetryJobOutcome::NotFound => Err(AppError::not_found("job not found")),
-        RetryJobOutcome::NotRetryable => Err(AppError::conflict(
+        Ok(record) => Ok(Json(record).into_response()),
+        Err(RetryError::NotFound) => Err(AppError::not_found("job not found")),
+        Err(RetryError::Running) => Err(AppError::conflict("任务仍在运行或停止中，请稍后重试")),
+        Err(RetryError::NotRetryable) => Err(AppError::conflict(
             "only failed, cancelled or partially completed jobs can be retried",
         )),
-        RetryJobOutcome::AtLimit => Err(AppError::new(
+        Err(RetryError::AtLimit) => Err(AppError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "too many queued or active jobs",
         )),
+        Err(RetryError::Conflict(err)) => Err(AppError::conflict(err)),
+        Err(RetryError::Internal(err)) => Err(err.into()),
     }
 }
 
@@ -959,7 +919,7 @@ pub(super) async fn download_result(
     Path(jid): Path<Uuid>,
 ) -> AppResult {
     let e = s
-        .store
+        .jobs
         .get(id.owner, jid)
         .await?
         .ok_or_else(|| AppError::not_found("job not found"))?;
@@ -997,27 +957,11 @@ pub(super) async fn delete_job(
     id: UserIdentity,
     Path(jid): Path<Uuid>,
 ) -> AppResult {
-    let jlock = s.job_lock(jid).await;
-    let _jguard = jlock.lock().await;
-    if s.running.lock().await.contains_key(&jid) {
-        return Err(AppError::conflict("任务仍在停止中，请稍后删除"));
+    match s.jobs.delete(id.owner, jid).await? {
+        DeleteOutcome::Deleted => Ok(StatusCode::NO_CONTENT.into_response()),
+        DeleteOutcome::NotFound => Err(AppError::not_found("job not found")),
+        DeleteOutcome::Running => Err(AppError::conflict("任务仍在停止中，请稍后删除")),
+        DeleteOutcome::NotTerminal => Err(AppError::conflict("cancel the job before deleting it")),
+        DeleteOutcome::Conflict => Err(AppError::conflict("job is no longer deletable")),
     }
-    let e = s
-        .store
-        .get(id.owner.clone(), jid)
-        .await?
-        .ok_or_else(|| AppError::not_found("job not found"))?;
-    if !e.record.status.is_terminal() {
-        return Err(AppError::conflict("cancel the job before deleting it"));
-    }
-    if !s.store.delete_terminal(id.owner.clone(), jid).await? {
-        return Err(AppError::conflict("job is no longer deletable"));
-    }
-    if let Err(err) = tokio::fs::remove_dir_all(&e.dir).await
-        && err.kind() != std::io::ErrorKind::NotFound
-    {
-        warn!(id = %jid, %err, "remove deleted job dir");
-    }
-    s.events.emit_deleted(&id.owner, jid);
-    Ok(StatusCode::NO_CONTENT.into_response())
 }

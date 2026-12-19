@@ -78,8 +78,9 @@ pub(crate) async fn job_events(
     State(st): State<AppState>,
     id: UserIdentity,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let rx = st.events.subscribe(&id.owner);
-    let args = (rx, st.events.shutdown);
+    let hub = st.jobs.events();
+    let rx = hub.subscribe(&id.owner);
+    let args = (rx, hub.shutdown.clone());
     let stream = stream::unfold(args, |(mut rx, sd)| async move {
         tokio::select! {
             biased;

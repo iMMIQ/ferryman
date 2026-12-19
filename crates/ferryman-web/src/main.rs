@@ -20,13 +20,14 @@ use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tower_http::{services::ServeDir, trace::TraceLayer};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
+mod coordinator;
 mod events;
 mod http;
 mod jobs;
@@ -35,13 +36,10 @@ mod runner;
 mod storage;
 mod store;
 
-pub(crate) use events::JobEventHub;
+use coordinator::JobCoordinator;
 pub(crate) use http::{AppError, AppResult, UserIdentity};
 use storage::StorageKind;
-use store::{
-    DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_TTL_SECONDS, JobStore, evict_user_caches,
-    sweep_expired_submissions, sweep_terminal_jobs,
-};
+use store::{DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_TTL_SECONDS, JobStore, evict_user_caches};
 
 const MAX_DIRECTORY_FILES: usize = 1000;
 const MAX_DIRECTORY_DEPTH: usize = 64;
@@ -58,31 +56,17 @@ const JOB_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 const JOB_SWEEP_BATCH: usize = 500;
 
 type SubmissionGateMap = HashMap<(String, Uuid), Arc<Mutex<()>>>;
-type JobLockMap = HashMap<Uuid, Arc<Mutex<()>>>;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
     #[cfg(feature = "lazycat")]
     delegate_tickets: Arc<Mutex<HashMap<String, (HeaderValue, std::time::Instant)>>>,
     store: JobStore,
-    running: Arc<Mutex<HashMap<Uuid, (u64, CancellationToken)>>>,
-    job_locks: Arc<Mutex<JobLockMap>>,
+    jobs: JobCoordinator,
     submission_gates: Arc<Mutex<SubmissionGateMap>>,
-    notify: Arc<Notify>,
-    events: JobEventHub,
     request_limits: Arc<RequestLimits>,
     translation_client: reqwest::Client,
     config: Arc<Config>,
-}
-
-impl AppState {
-    pub(crate) async fn job_lock(&self, id: Uuid) -> Arc<Mutex<()>> {
-        let mut locks = self.job_locks.lock().await;
-        if locks.len() >= 256 {
-            locks.retain(|_, v| Arc::strong_count(v) > 1);
-        }
-        locks.entry(id).or_default().clone()
-    }
 }
 
 pub(crate) struct Config {
@@ -394,7 +378,8 @@ async fn serve() -> Result<()> {
     let store = JobStore::open(data_dir.join("jobs.sqlite3"))
         .await
         .context("open job database")?;
-    let recovered = store
+    let jobs = JobCoordinator::new(store.clone());
+    let recovered = jobs
         .recover_nonterminal()
         .await
         .context("recover queued jobs")?;
@@ -414,18 +399,15 @@ async fn serve() -> Result<()> {
         #[cfg(feature = "lazycat")]
         delegate_tickets: Arc::default(),
         store,
-        running: Arc::default(),
-        job_locks: Arc::default(),
+        jobs,
         submission_gates: Arc::default(),
-        notify: Arc::new(Notify::new()),
-        events: JobEventHub::default(),
         request_limits: Arc::default(),
         translation_client,
         config: Arc::new(cfg),
     };
     let shutdown = CancellationToken::new();
     let worker = tokio::spawn(runner::job_worker(state.clone(), shutdown.clone()));
-    state.notify.notify_one();
+    state.jobs.wake_one();
 
     let (ret, cmax, cttl) = (
         env_u64(
@@ -439,14 +421,16 @@ async fn serve() -> Result<()> {
     let sweeper = tokio::spawn(async move {
         loop {
             if ret > 0 {
-                sweep_terminal_jobs(&sw, Duration::from_secs(ret)).await;
+                sw.jobs.sweep_terminal_jobs(Duration::from_secs(ret)).await;
             }
             let sub_ret = if ret > 0 {
                 ret
             } else {
                 DEFAULT_JOB_RETENTION_SECONDS
             };
-            sweep_expired_submissions(&sw, Duration::from_secs(sub_ret)).await;
+            sw.jobs
+                .sweep_expired_submissions(Duration::from_secs(sub_ret))
+                .await;
             if cmax > 0 || cttl > 0 {
                 evict_user_caches(&sw.config.data_dir, cmax, Duration::from_secs(cttl)).await;
             }
@@ -514,7 +498,7 @@ async fn serve() -> Result<()> {
 
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     info!(%listen, "Ferryman Web listening");
-    let ev = state.events.clone();
+    let ev = state.jobs.events().clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
@@ -523,7 +507,7 @@ async fn serve() -> Result<()> {
         .await?;
     sweeper.abort();
     shutdown.cancel();
-    state.notify.notify_waiters();
+    state.jobs.wake_all();
     let _ = tokio::time::timeout(Duration::from_secs(10), worker).await;
     Ok(())
 }
@@ -543,15 +527,14 @@ mod tests {
             allow_local_user: true,
             client: reqwest::Client::new(),
         };
+        let store = JobStore::open(base.join("jobs.sqlite3")).await.unwrap();
+        let jobs = JobCoordinator::new(store.clone());
         AppState {
             #[cfg(feature = "lazycat")]
             delegate_tickets: Arc::default(),
-            store: JobStore::open(base.join("jobs.sqlite3")).await.unwrap(),
-            running: Arc::default(),
-            job_locks: Arc::default(),
+            store,
+            jobs,
             submission_gates: Arc::default(),
-            notify: Arc::new(Notify::new()),
-            events: JobEventHub::default(),
             request_limits: Arc::default(),
             translation_client: reqwest::Client::new(),
             config: Arc::new(cfg),
@@ -1065,7 +1048,7 @@ mod tests {
 
         let sd = CancellationToken::new();
         let worker = tokio::spawn(runner::job_worker(st.clone(), sd.clone()));
-        st.notify.notify_one();
+        st.jobs.wake_one();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if st
@@ -1083,7 +1066,7 @@ mod tests {
         .await
         .unwrap();
         sd.cancel();
-        st.notify.notify_waiters();
+        st.jobs.wake_all();
         tokio::time::timeout(Duration::from_secs(5), worker)
             .await
             .unwrap()

@@ -8,7 +8,8 @@ import {
   onMounted,
   onUnmounted,
 } from "vue";
-import { ApiError, api, isCancelled } from "../lib/api";
+import { useQuery, useQueryClient } from "@tanstack/vue-query";
+import { ApiError, api } from "../lib/api";
 import type { JobsStore } from "../composables/useJobs";
 import type { Job, Phase } from "../lib/types";
 import {
@@ -34,65 +35,50 @@ const props = defineProps<{ store: JobsStore; createdIds?: string[] }>();
 defineEmits<{ create: [] }>();
 
 const toast = useToast();
+const queryClient = useQueryClient();
 const s = props.store.state;
 const detailId = ref<string | null>(null);
-const detailData = ref<Job | null>(null);
-const detailError = ref("");
 const deleting = ref(false);
 const nowMs = ref(Date.now());
 const notifPerm = ref<NotificationPermission | "unsupported">(
   typeof Notification !== "undefined" ? Notification.permission : "unsupported",
 );
-let ctrl: AbortController | null = null;
-let timer: ReturnType<typeof setTimeout> | null = null;
 let clockTimer: ReturnType<typeof setInterval> | null = null;
 
-function stop() {
-  ctrl?.abort();
-  ctrl = null;
-  if (timer) clearTimeout(timer);
-  timer = null;
-}
-
-async function fetchDetail(id: string) {
-  stop();
-  const c = (ctrl = new AbortController());
-  try {
-    const d = await api<Job>(`/api/jobs/${id}`, { signal: c.signal });
-    if (c !== ctrl) return;
-    detailData.value = d;
-    detailError.value = "";
-    if (!terminal(d)) timer = setTimeout(() => void fetchDetail(id), 2500);
-  } catch (e) {
-    if (!isCancelled(e) && c === ctrl) {
-      if (e instanceof ApiError && e.status === 404) {
-        detailId.value = null;
-        detailData.value = null;
-        detailError.value = "";
-        stop();
-      } else {
-        detailError.value = errorText(e);
-        timer = setTimeout(() => void fetchDetail(id), 2500);
-      }
+const detailQuery = useQuery<Job>({
+  queryKey: computed(() => ["jobs", "detail", detailId.value] as const),
+  enabled: computed(() => !!detailId.value),
+  queryFn: ({ signal }) => api<Job>(`/api/jobs/${detailId.value}`, { signal }),
+  refetchInterval: (q) => {
+    if (q.state.error instanceof ApiError && q.state.error.status === 404) {
+      return false;
     }
-  }
-}
-
-watch(detailId, (id) => {
-  detailData.value = null;
-  detailError.value = "";
-  if (id) void fetchDetail(id);
-  else stop();
+    const d = q.state.data;
+    return d && terminal(d) ? false : 2500;
+  },
+  refetchIntervalInBackground: false,
 });
+
+const detailError = computed(() =>
+  detailQuery.isError.value ? errorText(detailQuery.error.value) : "",
+);
+
+watch(
+  () => detailQuery.error.value,
+  (err) => {
+    if (err instanceof ApiError && err.status === 404) {
+      detailId.value = null;
+    }
+  },
+);
+
 watch(
   () => (detailId.value ? s.byId[detailId.value] : undefined),
   (live, prev) => {
-    if (live) {
-      detailData.value = live;
+    if (live && detailId.value) {
+      queryClient.setQueryData(["jobs", "detail", detailId.value], live);
     } else if (prev && detailId.value) {
       detailId.value = null;
-      detailData.value = null;
-      stop();
     }
   },
 );
@@ -103,12 +89,13 @@ onMounted(() => {
   }, 15000);
 });
 onUnmounted(() => {
-  stop();
   if (clockTimer) clearInterval(clockTimer);
 });
 
 const job = computed(() =>
-  detailId.value ? (detailData.value ?? s.byId[detailId.value]) : undefined,
+  detailId.value
+    ? (detailQuery.data.value ?? s.byId[detailId.value])
+    : undefined,
 );
 let priorFocus: HTMLElement | null = null;
 let focusedRow: Element | null = null;
@@ -257,7 +244,7 @@ async function action(j: Job, act: "retry" | "cancel" | "delete") {
   if (act === "delete") return void (deleting.value = true);
   deleting.value = false;
   await props.store.act(j.id, act);
-  if (detailId.value === j.id) void fetchDetail(j.id);
+  if (detailId.value === j.id) void detailQuery.refetch();
 }
 
 async function remove() {

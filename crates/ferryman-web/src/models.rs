@@ -211,27 +211,15 @@ pub(super) async fn save(
     validate_destination(&target.base_url, false)
         .await
         .map_err(AppError::bad)?;
-    let existing = find_model(&s, &id.owner, &target.id)
-        .await
-        .map_err(|_| AppError::internal("无法读取模型配置"))?;
-    if existing.is_none()
-        && s.store
-            .count_custom_models(id.owner.clone())
+    let api_key = match r.api_key {
+        Some(key) => key,
+        None => find_model(&s, &id.owner, &target.id)
             .await
             .map_err(|_| AppError::internal("无法读取模型配置"))?
-            >= MAX_USER_CUSTOM_MODELS
-    {
-        return Err(AppError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            format!("自定义模型数量已达上限（最多 {MAX_USER_CUSTOM_MODELS} 个）"),
-        ));
-    }
-    let api_key = r.api_key.unwrap_or_else(|| {
-        existing
             .filter(|m| m.info.target.base_url == target.base_url)
             .map(|m| m.api_key)
-            .unwrap_or_default()
-    });
+            .unwrap_or_default(),
+    };
     if api_key.len() > 8192
         || reqwest::header::HeaderValue::from_str(&format!("Bearer {api_key}")).is_err()
     {
@@ -251,10 +239,17 @@ pub(super) async fn save(
         },
         api_key,
     };
-    s.store
-        .save_models(id.owner, vec![model.clone()], false, false)
+    let saved = s
+        .store
+        .save_custom_model(id.owner, model.clone(), MAX_USER_CUSTOM_MODELS)
         .await
         .map_err(|_| AppError::internal("无法保存模型配置"))?;
+    if !saved {
+        return Err(AppError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("自定义模型数量已达上限（最多 {MAX_USER_CUSTOM_MODELS} 个）"),
+        ));
+    }
     Ok(Json(model.info).into_response())
 }
 
@@ -327,9 +322,16 @@ pub(super) async fn probe(
     id: UserIdentity,
     Json(r): Json<ProbeRequest>,
 ) -> AppResult {
+    let base_url = normalize_base_url(&r.base_url).map_err(AppError::bad)?;
+    // Reject invalid URLs, metadata hosts, and blocked IPs with 400 Bad Request before upstream probe.
+    let pinned = match validate_destination(&base_url, false).await {
+        Ok(Some(resolved)) => Some(resolved),
+        Ok(None) => validate_destination(&base_url, true)
+            .await
+            .map_err(|e| AppError::new(StatusCode::BAD_GATEWAY, e.to_string()))?,
+        Err(e) => return Err(AppError::bad(e)),
+    };
     let res: Result<ProbeResponse> = async {
-        let base_url = normalize_base_url(&r.base_url)?;
-        let pinned = validate_destination(&base_url, true).await?;
         let probe_client = if let Some((host, addrs)) = pinned {
             reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())

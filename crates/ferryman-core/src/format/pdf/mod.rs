@@ -22,14 +22,15 @@ mod extract;
 mod text;
 
 use extract::{
-    GeoCollector, MediaBoxGeo, PageCols, Para, build_paragraphs, merge_across_pages,
-    normalize_cid_widths, page_cols, rot,
+    GeoCollector, MediaBoxGeo, PageCols, Para, angle_diff, build_paragraphs,
+    find_two_column_gutter, merge_across_pages, normalize_cid_widths, page_cols, rot,
 };
 pub use text::PdfFont;
 
 struct PageData {
     media: MediaBoxGeo,
     cols: PageCols,
+    gutter: Option<f64>,
     paras: Vec<Para>,
 }
 
@@ -77,13 +78,14 @@ impl PdfDoc {
         merge_across_pages(&mut pages);
         let (mut page_data, mut seg_index) = (Vec::with_capacity(pages.len()), Vec::new());
         for (media, paras) in pages {
-            let cols = page_cols(
-                paras
-                    .iter()
-                    .flat_map(|p| &p.lines)
-                    .filter(|l| l.angle.abs() <= 0.1),
-            )
-            .unwrap_or(PageCols {
+            let horiz_lines: Vec<_> = paras
+                .iter()
+                .flat_map(|p| &p.lines)
+                .filter(|l| l.angle.abs() <= 0.1)
+                .cloned()
+                .collect();
+            let gutter = find_two_column_gutter(&horiz_lines, media);
+            let cols = page_cols(horiz_lines.iter()).unwrap_or(PageCols {
                 x0: media.0,
                 x1: media.2,
                 leading: 13.5,
@@ -93,7 +95,12 @@ impl PdfDoc {
                     seg_index.push((page_data.len(), pi));
                 }
             }
-            page_data.push(PageData { media, cols, paras });
+            page_data.push(PageData {
+                media,
+                cols,
+                gutter,
+                paras,
+            });
         }
         ensure!(
             !seg_index.is_empty(),
@@ -133,6 +140,9 @@ impl Document for PdfDoc {
     ) -> Result<()> {
         let mut tr_by_para: HashMap<(usize, usize), &str> = HashMap::new();
         for (id, tr) in translations {
+            if tr.trim().is_empty() {
+                continue;
+            }
             let Some(&(p, x)) = self.seg_index.get(*id) else {
                 continue;
             };
@@ -155,7 +165,11 @@ impl Document for PdfDoc {
                         .max(1)
                 })
                 .collect();
-            tr_by_para.extend(frags.into_iter().zip(split_page_translation(tr, &weights)));
+            for (frag, piece) in frags.into_iter().zip(split_page_translation(tr, &weights)) {
+                if !piece.trim().is_empty() {
+                    tr_by_para.insert(frag, piece);
+                }
+            }
         }
 
         let mut layouts = HashMap::new();
@@ -166,13 +180,17 @@ impl Document for PdfDoc {
             let right_limit = if angle.abs() > 0.1 {
                 para.x1
             } else {
+                let col_limit = match pg.gutter {
+                    Some(g) if para.x1 <= g => (g - para.size * 0.5).max(para.x1),
+                    _ => pg.cols.x1.max(para.x1),
+                };
                 let neighbor_right = pg
                     .paras
                     .iter()
                     .enumerate()
                     .filter(|&(j, n)| {
                         j != xi
-                            && (n.lines[0].angle - angle).abs() <= 0.1
+                            && angle_diff(n.lines[0].angle, angle) <= 0.1
                             && n.x0 > para.x1 - para.size * 0.5
                             && n.top > para.bot
                             && n.bot < para.top
@@ -180,11 +198,11 @@ impl Document for PdfDoc {
                     .map(|(_, n)| n.x0)
                     .fold(f64::INFINITY, f64::min);
                 if neighbor_right.is_finite() {
-                    (neighbor_right - para.size * 0.5).max(para.x1)
-                } else if mode == OutputMode::Replace {
-                    para.x1.max(pg.cols.x1)
+                    (neighbor_right - para.size * 0.5)
+                        .min(col_limit)
+                        .max(para.x1)
                 } else {
-                    pg.cols.x1.max(para.x1)
+                    col_limit
                 }
             };
             let wrap_w = (right_limit - para.x0).max(para.size * 4.0);
@@ -197,7 +215,7 @@ impl Document for PdfDoc {
                     .enumerate()
                     .filter(|&(j, n)| {
                         j != xi
-                            && (n.lines[0].angle - angle).abs() <= 0.1
+                            && angle_diff(n.lines[0].angle, angle) <= 0.1
                             && n.top < para.top - para.size * 0.3
                             && n.x0 < para.x0 + wrap_w
                             && n.x1 > para.x0
@@ -488,21 +506,29 @@ fn draw_line(
     color: (u8, u8, u8),
 ) {
     let (kx, ky) = ((x - media.0) as f32, (media.3 - y) as f32);
-    s.push_transform(&Transform::from_rotate_at(
-        (-angle.to_degrees()) as f32,
-        kx,
-        ky,
-    ));
+    let (deg, sz_f32) = ((-angle.to_degrees()) as f32, sz as f32);
+    if !kx.is_finite() || !ky.is_finite() || !deg.is_finite() || !sz_f32.is_finite() {
+        return;
+    }
+    let tf = Transform::from_rotate_at(deg, kx, ky);
+    if ![tf.sx(), tf.ky(), tf.kx(), tf.sy(), tf.tx(), tf.ty()]
+        .into_iter()
+        .all(f32::is_finite)
+    {
+        return;
+    }
+    s.push_transform(&tf);
     s.set_fill(Some(fill_rgb(color)));
     let mut adv = 0.0;
     for p in &line.pieces {
-        if !p.glyphs.is_empty() {
+        let gx = kx + (adv * sz) as f32;
+        if !p.glyphs.is_empty() && gx.is_finite() {
             s.draw_glyphs(
-                Point::from_xy(kx + (adv * sz) as f32, ky),
+                Point::from_xy(gx, ky),
                 &p.glyphs,
                 fonts.fonts[p.font].krilla.clone(),
                 &p.text,
-                sz as f32,
+                sz_f32,
                 false,
             );
         }
@@ -1053,5 +1079,23 @@ mod tests {
                 .flat_map(|p| &p.glyphs)
                 .all(|g| g.glyph_id.to_u32() != 0)
         );
+        // Unicode line/paragraph separators and standalone CR normalize cleanly without font errors.
+        let sep_layout = fonts
+            .layout(
+                "第一行\u{2028}第二行\u{2029}第三行\r第四行",
+                400.0,
+                200.0,
+                12.0,
+            )
+            .unwrap();
+        assert_eq!(sep_layout.lines.len(), 4);
+        assert!(extract::angle_diff(std::f64::consts::PI, -std::f64::consts::PI) < 1e-9);
+
+        // Empty/whitespace translations do not emit blank pages in Bilingual mode.
+        let empty_out = dir.path().join("empty-bi.pdf");
+        pdf.write(&[(0, "   ".into())], &empty_out, OutputMode::Bilingual)
+            .unwrap();
+        let empty_doc = lopdf::Document::load_mem(&fs::read(&empty_out).unwrap()).unwrap();
+        assert_eq!(empty_doc.get_pages().len(), 1);
     }
 }

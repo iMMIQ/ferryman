@@ -334,10 +334,11 @@ pub(crate) async fn translate_batch_using(
         }
         best
     } else if best_n == 0 && (overflow || got_ok) {
+        let retry_ctx: &[&str] = if overflow { &[] } else { context };
         if cues.len() > 1 {
             let (l, r) = cues.split_at(cues.len() / 2);
-            let mut out = Box::pin(translate_batch_using(client, l, context, target)).await;
-            out.extend(Box::pin(translate_batch_using(client, r, context, target)).await);
+            let mut out = Box::pin(translate_batch_using(client, l, retry_ctx, target)).await;
+            out.extend(Box::pin(translate_batch_using(client, r, retry_ctx, target)).await);
             out
         } else if cues.len() == 1 {
             vec![translate_using(client, cues[0], target).await.ok()]
@@ -517,6 +518,10 @@ pub(crate) fn parse_tagged(resp: &str, count: usize) -> Vec<Option<String>> {
             rest = &after[dend..];
             continue;
         };
+        if n < 1 || n as usize > count {
+            rest = content;
+            continue;
+        }
         let raw_close = format!("</c{raw_num}>");
         let norm_close = format!("</c{n}>");
         let bound = find_next_cue_open(content, count).unwrap_or(content.len());
@@ -570,6 +575,9 @@ mod tests {
             parse_tagged("<c01>一</c01>\n<c02>二</c02>", 2),
             vec![Some("一".into()), Some("二".into())]
         );
+        // Out-of-range tags must be skipped in O(N) time instead of O(N^2).
+        let spam = format!("{}<c1>ok</c1>", "<c0>".repeat(50_000));
+        assert_eq!(parse_tagged(&spam, 1), vec![Some("ok".into())]);
         assert!(contains_cue_tag("Use <c2> tag") && contains_cue_tag("evil </c1>"));
         assert!(!contains_cue_tag("plain <code> text"));
         assert_eq!(

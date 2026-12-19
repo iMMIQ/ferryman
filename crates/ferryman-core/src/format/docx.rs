@@ -16,10 +16,13 @@ struct ParChunk {
     text: String,
     runs: Vec<TextRun>,
     controls: Vec<Range<usize>>,
+    break_start: Option<usize>,
 }
 
 struct Par {
     range: Range<usize>,
+    end_tag_start: Option<usize>,
+    has_sect_pr: bool,
     chunks: Vec<ParChunk>,
 }
 
@@ -180,7 +183,15 @@ fn parse_paragraphs(xml: &str) -> Result<Vec<Par>> {
             text: String::new(),
             runs: Vec::new(),
             controls: Vec::new(),
+            break_start: None,
         }];
+        let has_sect_pr = node
+            .children()
+            .find(|c| c.is_element() && c.has_tag_name((W_NS, "pPr")))
+            .is_some_and(|ppr| {
+                ppr.children()
+                    .any(|c| c.is_element() && c.has_tag_name((W_NS, "sectPr")))
+            });
         for t in node.descendants().filter(|n| n.is_element()) {
             if t.ancestors().skip(1).find(|n| n.has_tag_name((W_NS, "p"))) != Some(node) {
                 continue;
@@ -189,6 +200,8 @@ fn parse_paragraphs(xml: &str) -> Result<Vec<Par>> {
                 a.has_tag_name((W_NS, "pPr"))
                     || a.has_tag_name((W_NS, "rPr"))
                     || a.has_tag_name((W_NS, "t"))
+                    || a.has_tag_name((W_NS, "del"))
+                    || a.has_tag_name((W_NS, "moveFrom"))
             }) {
                 continue;
             }
@@ -214,17 +227,23 @@ fn parse_paragraphs(xml: &str) -> Result<Vec<Par>> {
                     cur.controls.push(t.range());
                 } else {
                     // Preserve page/column breaks intact and split runs into independent chunks
-                    // so Replace mode keeps text on its original page/column without duplicating breaks.
+                    // so Replace and Bilingual modes keep text on its original page/column.
+                    cur.break_start = Some(t.range().start);
                     chunks.push(ParChunk {
                         text: String::new(),
                         runs: Vec::new(),
                         controls: Vec::new(),
+                        break_start: None,
                     });
                 }
             }
         }
+        let range = node.range();
+        let end_tag_start = xml[range.clone()].rfind("</").map(|rel| range.start + rel);
         paragraphs.push(Par {
-            range: node.range(),
+            range,
+            end_tag_start,
+            has_sect_pr,
             chunks,
         });
     }
@@ -299,8 +318,13 @@ fn translated_run(run: &TextRun, text: &str) -> String {
     out
 }
 
-fn bilingual_content(text: &str) -> String {
+fn bilingual_content_ns(text: &str, with_ns: bool) -> String {
     let norm = text.replace("\r\n", "\n").replace('\r', "\n");
+    let ns = if with_ns {
+        format!(" xmlns:w=\"{W_NS}\"")
+    } else {
+        String::new()
+    };
     let mut out = String::new();
     for part in norm.split_inclusive(['\n', '\t']) {
         let ctrl = part.chars().last().filter(|c| matches!(c, '\n' | '\t'));
@@ -310,16 +334,20 @@ fn bilingual_content(text: &str) -> String {
             part
         };
         if !body.is_empty() {
-            out.push_str("<w:t xml:space=\"preserve\">");
+            out.push_str(&format!("<w:t{ns} xml:space=\"preserve\">"));
             out.push_str(&xml_escape(body));
             out.push_str("</w:t>");
         }
         if let Some(c) = ctrl {
             let tag = if c == '\n' { "br" } else { "tab" };
-            out.push_str(&format!("<w:{tag}/>"));
+            out.push_str(&format!("<w:{tag}{ns}/>"));
         }
     }
     out
+}
+
+fn bilingual_content(text: &str) -> String {
+    bilingual_content_ns(text, false)
 }
 
 impl Document for DocxDoc {
@@ -361,20 +389,47 @@ impl Document for DocxDoc {
             for (p_i, p) in part.paragraphs.iter().enumerate() {
                 match mode {
                     OutputMode::Bilingual => {
-                        let translated_chunks: Vec<&str> = (0..p.chunks.len())
-                            .filter_map(|c_i| tr_map.get(&(p_i, c_i)).copied())
-                            .collect();
-                        if !translated_chunks.is_empty() {
-                            let combined = translated_chunks.join("\n");
-                            edits.push((
-                                p.range.end..p.range.end,
-                                format!(
-                                    "<w:p xmlns:w=\"{W_NS}\"><w:pPr><w:spacing w:after=\"160\"/></w:pPr>\
-                                     <w:r><w:rPr><w:color w:val=\"6A6A9A\"/><w:i/><w:sz w:val=\"21\"/></w:rPr>\
-                                     {}</w:r></w:p>",
-                                    bilingual_content(&combined)
-                                ),
-                            ));
+                        let mut trailing_chunks = Vec::new();
+                        for (c_i, chunk) in p.chunks.iter().enumerate() {
+                            let Some(&text) = tr_map.get(&(p_i, c_i)) else {
+                                continue;
+                            };
+                            if let Some(brk_pos) = chunk.break_start {
+                                edits.push((
+                                    brk_pos..brk_pos,
+                                    format!(
+                                        "<w:br xmlns:w=\"{W_NS}\"/>{}",
+                                        bilingual_content_ns(text, true)
+                                    ),
+                                ));
+                            } else {
+                                trailing_chunks.push(text);
+                            }
+                        }
+                        if !trailing_chunks.is_empty() {
+                            let combined = trailing_chunks.join("\n");
+                            if p.has_sect_pr
+                                && let Some(end_pos) = p.end_tag_start
+                            {
+                                edits.push((
+                                    end_pos..end_pos,
+                                    format!(
+                                        "<w:r xmlns:w=\"{W_NS}\"><w:rPr><w:color w:val=\"6A6A9A\"/><w:i/><w:sz w:val=\"21\"/></w:rPr>\
+                                         <w:br/>{}</w:r>",
+                                        bilingual_content(&combined)
+                                    ),
+                                ));
+                            } else {
+                                edits.push((
+                                    p.range.end..p.range.end,
+                                    format!(
+                                        "<w:p xmlns:w=\"{W_NS}\"><w:pPr><w:spacing w:after=\"160\"/></w:pPr>\
+                                         <w:r><w:rPr><w:color w:val=\"6A6A9A\"/><w:i/><w:sz w:val=\"21\"/></w:rPr>\
+                                         {}</w:r></w:p>",
+                                        bilingual_content(&combined)
+                                    ),
+                                ));
+                            }
                         }
                     }
                     OutputMode::Replace => {
@@ -508,5 +563,57 @@ mod tests {
             normalize_zip_rel("word", "header%201.xml#frag"),
             "word/header 1.xml"
         );
+
+        // Tracked deletions (<w:del>) keep their controls intact, and Bilingual keeps page/section breaks aligned.
+        let trk_in = dir.path().join("tracked.docx");
+        let trk_xml = format!(
+            r#"<w:document xmlns:w="{W_NS}"><w:body><w:p><w:r><w:t>Keep</w:t></w:r><w:del><w:r><w:delText>Old</w:delText><w:tab/><w:br/></w:r></w:del></w:p><w:p><w:r><w:t>Page1</w:t><w:br w:type="page"/><w:t>Page2</w:t></w:r></w:p><w:p><w:pPr><w:sectPr/></w:pPr><w:r><w:t>Sec1</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        let mut zw4 = zip::ZipWriter::new(std::fs::File::create(&trk_in).unwrap());
+        zw4.start_file("word/document.xml", SimpleFileOptions::default())
+            .unwrap();
+        zw4.write_all(trk_xml.as_bytes()).unwrap();
+        zw4.finish().unwrap();
+        let mut trk_doc = DocxDoc::open(&trk_in).unwrap();
+        let trk_segs: Vec<String> = trk_doc.segments().into_iter().map(|s| s.text).collect();
+        assert_eq!(trk_segs, vec!["Keep", "Page1", "Page2", "Sec1"]);
+
+        let trk_rep = dir.path().join("tracked-rep.docx");
+        trk_doc
+            .write(&[(0, "保留".into())], &trk_rep, OutputMode::Replace)
+            .unwrap();
+        let trk_rep_xml = ZipDoc::load(&trk_rep)
+            .unwrap()
+            .read_text("word/document.xml")
+            .unwrap();
+        assert!(
+            trk_rep_xml
+                .contains("<w:del><w:r><w:delText>Old</w:delText><w:tab/><w:br/></w:r></w:del>")
+        );
+
+        let trk_bi = dir.path().join("tracked-bi.docx");
+        trk_doc
+            .write(
+                &[
+                    (1, "第一页".into()),
+                    (2, "第二页".into()),
+                    (3, "第一节".into()),
+                ],
+                &trk_bi,
+                OutputMode::Bilingual,
+            )
+            .unwrap();
+        let trk_bi_xml = ZipDoc::load(&trk_bi)
+            .unwrap()
+            .read_text("word/document.xml")
+            .unwrap();
+        assert!(roxmltree::Document::parse(&trk_bi_xml).is_ok());
+        let p1_pos = trk_bi_xml.find("第一页").unwrap();
+        let br_pos = trk_bi_xml.find(r#"<w:br w:type="page"/>"#).unwrap();
+        let p2_pos = trk_bi_xml.find("第二页").unwrap();
+        assert!(p1_pos < br_pos && br_pos < p2_pos, "xml={trk_bi_xml}");
+        let s1_pos = trk_bi_xml.find("第一节").unwrap();
+        let sect_p_end = trk_bi_xml.rfind("</w:p>").unwrap();
+        assert!(s1_pos < sect_p_end, "xml={trk_bi_xml}");
     }
 }

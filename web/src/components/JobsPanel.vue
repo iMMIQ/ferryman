@@ -218,17 +218,25 @@ const phaseCount = (p: Phase): number | null => {
 };
 
 const ratio = (j: Job) =>
-  Math.max(0, Math.min(1, j.translated / (j.total || 1)));
-const progressText = (j: Job) =>
   j.total > 0
-    ? t("jobs.progressLabel", {
-        translated: j.translated,
-        total: j.total,
-        pct: Math.min(100, Math.round((j.translated / j.total) * 100)),
-      })
-    : j.status === "queued"
-      ? t("jobs.waitingQueue")
-      : t("jobs.preparing");
+    ? Math.max(0, Math.min(1, j.translated / j.total))
+    : j.status === "completed"
+      ? 1
+      : 0;
+const progressText = (j: Job) => {
+  if (j.total > 0) {
+    return t("jobs.progressLabel", {
+      translated: j.translated,
+      total: j.total,
+      pct: Math.min(100, Math.round((j.translated / j.total) * 100)),
+    });
+  }
+  if (j.status === "queued") return t("jobs.waitingQueue");
+  if (j.status === "completed")
+    return t("jobs.progressLabel", { translated: 0, total: 0, pct: 100 });
+  if (j.status === "failed" || j.status === "cancelled") return "—";
+  return t("jobs.preparing");
+};
 
 const details = (j: Job) => {
   detailId.value = j.id;
@@ -259,9 +267,29 @@ async function remove() {
 
 async function copyDiagnostics(text: string) {
   try {
-    await navigator.clipboard.writeText(text);
-    toast.success(t("jobs.copied"));
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      toast.success(t("jobs.copied"));
+      return;
+    }
   } catch {}
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    area.style.pointerEvents = "none";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(area);
+    if (ok) {
+      toast.success(t("jobs.copied"));
+      return;
+    }
+  } catch {}
+  toast.error(t("jobs.copyFailed"));
 }
 
 async function requestNotifications() {

@@ -65,12 +65,32 @@ pub(super) async fn job_worker(state: AppState, shutdown: CancellationToken) {
                     }
                     running.insert(id, (seq, cancel.clone()));
                 }
-                let still_starting = matches!(
-                    state.store.get(entry.owner.clone(), id).await,
-                    Ok(Some(ref cur))
-                        if cur.record.status == JobStatus::StartingModel
-                            && cur.run_seq == expected_run
-                );
+                let check = state.store.get(entry.owner.clone(), id).await;
+                let still_starting = match check {
+                    Ok(Some(ref cur)) => {
+                        cur.record.status == JobStatus::StartingModel && cur.run_seq == expected_run
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        warn!(%id, %err, "failed to verify claimed job; releasing back to queue");
+                        let mut running = state.running.lock().await;
+                        if running.get(&id).is_some_and(|(s, _)| *s == seq) {
+                            running.remove(&id);
+                        }
+                        let _ = mutate_emit(&state, id, move |e| {
+                            if e.run_seq != expected_run
+                                || e.record.status != JobStatus::StartingModel
+                            {
+                                return false;
+                            }
+                            e.record.status = JobStatus::Queued;
+                            true
+                        })
+                        .await;
+                        claim_backoff = true;
+                        break;
+                    }
+                };
                 if !still_starting || cancel.is_cancelled() {
                     let mut running = state.running.lock().await;
                     if running.get(&id).is_some_and(|(s, _)| *s == seq) {
@@ -357,6 +377,28 @@ async fn run_job(
             return Ok(());
         }
         if !summary.failed_files.is_empty() {
+            if last_progress.total > 0 {
+                let _ = state
+                    .store
+                    .mutate(id, move |e| {
+                        if e.run_seq != expected_run || e.record.status != JobStatus::Translating {
+                            return false;
+                        }
+                        (
+                            e.record.total,
+                            e.record.completed,
+                            e.record.translated,
+                            e.record.failed_segments,
+                        ) = (
+                            last_progress.total,
+                            last_progress.completed,
+                            last_progress.translated,
+                            last_progress.failed,
+                        );
+                        true
+                    })
+                    .await;
+            }
             bail!("{}", summary.failed_files[0].1);
         }
         if !mutate_emit(state, id, move |e| {
@@ -408,8 +450,14 @@ pub(crate) async fn save_job_result(entry: &JobEntry) -> Result<()> {
     let retry_hash = entry.retry_base_hash.as_deref();
     let overwrite = entry.overwrite || retry_hash.is_some();
 
+    #[cfg(unix)]
+    let mut existing_perms: Option<std::fs::Permissions> = None;
     match tokio::fs::symlink_metadata(&target).await {
         Ok(m) if m.is_file() && !m.file_type().is_symlink() => {
+            #[cfg(unix)]
+            {
+                existing_perms = Some(m.permissions());
+            }
             let cur = file_sha256(&target).await?;
             if cur == out_hash {
                 return Ok(());
@@ -455,6 +503,11 @@ pub(crate) async fn save_job_result(entry: &JobEntry) -> Result<()> {
     let src_output = entry.output.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
         if overwrite {
+            #[cfg(unix)]
+            if let Some(perms) = existing_perms {
+                std::fs::set_permissions(&tmp_path, perms)
+                    .with_context(|| format!("restore permissions on {}", target.display()))?;
+            }
             tmp_path.persist(&target).map_err(|e| e.error)?;
             return Ok(());
         }

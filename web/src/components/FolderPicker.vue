@@ -381,7 +381,7 @@ async function create() {
               : t('folder.selectAria', { name: e.name })
           "
           :aria-pressed="selected(e.path)"
-          :disabled="e.kind === 'file' && !e.supported"
+          :disabled="(e.kind === 'file' && !e.supported) || s.creating"
           @click="toggle(e)"
         >
           <span class="folder-checkbox-box" aria-hidden="true">
@@ -401,7 +401,7 @@ async function create() {
         <button
           type="button"
           class="folder-row-main plain"
-          :disabled="e.kind === 'file' && !e.supported"
+          :disabled="(e.kind === 'file' && !e.supported) || s.creating"
           @click="
             e.kind === 'directory' && e.path !== s.path
               ? nav(s.storage, e.path)

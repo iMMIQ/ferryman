@@ -292,8 +292,8 @@ pub fn normalize_base_url(value: &str) -> Result<String, CoreError> {
     }
     let raw_path = url.path().trim_end_matches('/');
     let path = match raw_path.strip_suffix("/chat/completions") {
-        Some("") => "/chat/completions",
-        Some(prefix) => prefix,
+        Some(prefix) if prefix.trim_end_matches('/').is_empty() => "/chat/completions",
+        Some(prefix) => prefix.trim_end_matches('/'),
         None if raw_path.is_empty() => "/v1",
         None => raw_path,
     }
@@ -381,6 +381,14 @@ mod tests {
         assert_eq!(
             chat_url("https://ark.cn-beijing.volces.com/api/v3/chat/completions"),
             "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
+        );
+        // Repeated slashes before /chat/completions stay idempotent and keep the endpoint path.
+        let norm_root = normalize_base_url("https://api.example.com//chat/completions").unwrap();
+        assert_eq!(norm_root, "https://api.example.com/chat/completions");
+        assert_eq!(normalize_base_url(&norm_root).unwrap(), norm_root);
+        assert_eq!(
+            normalize_base_url("https://api.example.com/v1//chat/completions").unwrap(),
+            "https://api.example.com/v1"
         );
         assert!(normalize_base_url("ftp://example.com").is_err());
         assert!(normalize_base_url("https://user:pass@example.com").is_err());

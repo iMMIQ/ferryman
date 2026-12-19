@@ -497,8 +497,10 @@ async function submit(direct = false) {
       saveAttempt();
     }
     if (!s.result) s.result = t("create.createdSuccess", { added });
-    toast.success(s.result);
-    await props.completed(ids, s.result);
+    const notice = s.result;
+    toast.success(notice);
+    await props.completed(ids, notice);
+    s.result = "";
   } catch (e) {
     s.error =
       cap.sourceMode === "mounted"
@@ -510,6 +512,8 @@ async function submit(direct = false) {
   } finally {
     activeXhr = snap = undefined;
     s.uploading = false;
+    s.progress = null;
+    s.uploadLabel = "";
     s.stage = "editing";
     s.preview = null;
   }
@@ -957,10 +961,13 @@ defineExpose({ chooseFile, addDroppedFiles });
         role="status"
       >
         <div class="row between">
-          <label for="upload-meter" class="tabular">
+          <label v-if="s.uploading" for="upload-meter" class="tabular">
             {{ s.uploadLabel || t("create.uploadPreparing") }}
-            {{ s.uploading && s.progress !== null ? `${s.progress}%` : "" }}
+            {{ s.progress !== null ? `${s.progress}%` : "" }}
           </label>
+          <span v-else class="tabular">
+            {{ s.uploadLabel || t("create.uploadPreparing") }}
+          </span>
           <button
             v-if="s.sourceMode === 'upload'"
             id="cancel-upload"

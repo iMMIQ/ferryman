@@ -209,6 +209,31 @@ fn invalid_cli_formats_and_directory_options_fail_before_translation() {
             "--output".into(),
             root.path().to_string_lossy().into_owned(),
         ],
+        vec![
+            "--input".into(),
+            root.path().join("book.txt").to_string_lossy().into_owned(),
+            "--output".into(),
+            "".into(),
+        ],
+        vec![
+            "--input".into(),
+            root.path().join("book.txt").to_string_lossy().into_owned(),
+            "--output".into(),
+            "nonexistent_dir/".into(),
+        ],
+        vec![
+            "--input".into(),
+            root.path().join("book.txt").to_string_lossy().into_owned(),
+            "--subtitle-batch-size".into(),
+            "0".into(),
+        ],
+        vec![
+            "--input".into(),
+            root.path().join("book.txt").to_string_lossy().into_owned(),
+            "--no-cache".into(),
+            "--cache-dir".into(),
+            root.path().join("cache").to_string_lossy().into_owned(),
+        ],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_ferryman"))
             .args(args)

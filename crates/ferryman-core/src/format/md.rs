@@ -23,6 +23,74 @@ struct Span {
     text: String,
 }
 
+fn update_frontmatter_delims(
+    line: &str,
+    is_yaml: bool,
+    bracket_depth: &mut usize,
+    multi_quote: &mut Option<&'static str>,
+    open_quote: &mut Option<char>,
+) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(delim) = *multi_quote {
+            if bytes[i..].starts_with(delim.as_bytes()) {
+                *multi_quote = None;
+                i += 3;
+            } else if delim == "\"\"\"" && bytes[i] == b'\\' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = *open_quote {
+            if q == '"' && bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if q == '\'' && is_yaml && bytes[i..].starts_with(b"''") {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == q as u8 {
+                *open_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            break;
+        }
+        if !is_yaml && bytes[i..].starts_with(b"\"\"\"") {
+            *multi_quote = Some("\"\"\"");
+            i += 3;
+            continue;
+        }
+        if !is_yaml && bytes[i..].starts_with(b"'''") {
+            *multi_quote = Some("'''");
+            i += 3;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => {
+                *open_quote = Some('"');
+            }
+            b'\'' => {
+                *open_quote = Some('\'');
+            }
+            b'[' | b'{' => *bracket_depth += 1,
+            b']' | b'}' => *bracket_depth = bracket_depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    // Single-line quotes in TOML cannot span lines.
+    if !is_yaml {
+        *open_quote = None;
+    }
+}
+
 impl MdDoc {
     pub fn open(path: &Path) -> Result<Self> {
         let source =
@@ -45,13 +113,20 @@ impl MdDoc {
             let mut closed = false;
             let mut has_kv = false;
             let mut valid = true;
+            let mut bracket_depth: usize = 0;
+            let mut multi_quote: Option<&'static str> = None;
+            let mut open_quote: Option<char> = None;
             for (i, line) in body.split_inclusive('\n').enumerate() {
                 end += line.len();
                 if i == 0 {
                     continue;
                 }
                 let trimmed = line.trim();
-                if trimmed == first || (is_yaml && trimmed == "...") {
+                if multi_quote.is_none()
+                    && open_quote.is_none()
+                    && bracket_depth == 0
+                    && (trimmed == first || (is_yaml && trimmed == "..."))
+                {
                     closed = true;
                     break;
                 }
@@ -59,19 +134,30 @@ impl MdDoc {
                     valid = false;
                     break;
                 }
-                if trimmed.is_empty() || trimmed.starts_with('#') {
+                let in_multiline =
+                    multi_quote.is_some() || open_quote.is_some() || bracket_depth > 0;
+                if !in_multiline && (trimmed.is_empty() || trimmed.starts_with('#')) {
                     continue;
                 }
                 let indented = line.starts_with([' ', '\t']);
-                if trimmed.contains(sep) {
-                    has_kv = true;
-                } else if !indented
-                    && !(is_yaml && (trimmed == "-" || trimmed.starts_with("- ")))
-                    && !(!is_yaml && trimmed.starts_with('[') && trimmed.ends_with(']'))
-                {
-                    valid = false;
-                    break;
+                if !in_multiline {
+                    if trimmed.contains(sep) {
+                        has_kv = true;
+                    } else if !indented
+                        && !(is_yaml && (trimmed == "-" || trimmed.starts_with("- ")))
+                        && !(!is_yaml && trimmed.starts_with('[') && trimmed.ends_with(']'))
+                    {
+                        valid = false;
+                        break;
+                    }
                 }
+                update_frontmatter_delims(
+                    trimmed,
+                    is_yaml,
+                    &mut bracket_depth,
+                    &mut multi_quote,
+                    &mut open_quote,
+                );
             }
             if closed && valid && has_kv {
                 bom_len + end
@@ -354,5 +440,13 @@ mod tests {
             .collect();
         let rendered_num = esc_num.render(&num_tr, OutputMode::Replace);
         assert!(!rendered_num.contains('\\'), "rendered_num={rendered_num}");
+
+        // Multi-line unindented TOML arrays and triple-quoted strings stay protected in frontmatter.
+        let toml_fm = MdDoc::parse(
+            "+++\ntitle = \"Keep\"\ntags = [\n\"rust\",\n\"docs\"\n]\ndesc = \"\"\"\nline 1\nline 2\n\"\"\"\n+++\n\nTranslate me.\n"
+                .into(),
+        );
+        let toml_segs: Vec<String> = toml_fm.segments().into_iter().map(|s| s.text).collect();
+        assert_eq!(toml_segs, vec!["Translate me."]);
     }
 }

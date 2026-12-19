@@ -467,7 +467,12 @@ async fn serve() -> Result<()> {
             "/api/jobs",
             get(jobs::list_jobs)
                 .post(jobs::create_job)
-                .layer(DefaultBodyLimit::disable()),
+                .layer::<_, std::convert::Infallible>(middleware::from_fn(
+                    http::guard_multipart_framing,
+                ))
+                .layer(DefaultBodyLimit::max(
+                    (MAX_UPLOAD_BYTES as usize).saturating_add(2 * 1024 * 1024),
+                )),
         )
         .route("/api/jobs/active", get(jobs::list_active_jobs))
         .route("/api/jobs/events", get(events::job_events))
@@ -496,6 +501,7 @@ async fn serve() -> Result<()> {
                 .precompressed_br()
                 .append_index_html_on_directories(true),
         )
+        .layer(middleware::from_fn(http::csrf_protect))
         .layer(middleware::from_fn(http::response_headers));
     #[cfg(feature = "lazycat")]
     let app = app.layer(middleware::from_fn_with_state(
@@ -813,6 +819,42 @@ mod tests {
                     .0,
                 StatusCode::BAD_REQUEST,
                 "url={bad_url}"
+            );
+            assert_eq!(
+                models::probe(
+                    State(st.clone()),
+                    u(),
+                    Json(models::ProbeRequest {
+                        base_url: bad_url.into(),
+                        api_key: None,
+                        id: None,
+                    })
+                )
+                .await
+                .unwrap_err()
+                .0,
+                StatusCode::BAD_REQUEST,
+                "probe url={bad_url}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ov_root = tmp.path().join("ov-root");
+            std::fs::create_dir_all(&ov_root).unwrap();
+            let ov_target = ov_root.join("secret.txt");
+            std::fs::write(&ov_target, "old").unwrap();
+            std::fs::set_permissions(&ov_target, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let ov_dir = tmp.path().join("ov-job");
+            let mut ov_entry = test_entry(ov_dir, &u().owner, JobStatus::Writing, 1);
+            std::fs::write(&ov_entry.output, "new").unwrap();
+            ov_entry.save_root = Some(ov_root);
+            ov_entry.save_to = Some(ov_target.clone());
+            ov_entry.overwrite = true;
+            runner::save_job_result(&ov_entry).await.unwrap();
+            assert_eq!(
+                std::fs::metadata(&ov_target).unwrap().permissions().mode() & 0o777,
+                0o600
             );
         }
         let mut huge_conc = req("https://a.test/v1", None);

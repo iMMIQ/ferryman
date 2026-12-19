@@ -45,6 +45,7 @@ export function useJobs() {
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let listSeq = 0;
+  let pendingCursors: (string | null)[] | null = null;
   let disposed = false;
 
   const mergeLive = (items: Job[]) => {
@@ -114,9 +115,10 @@ export function useJobs() {
   }
 
   async function fetchList(targetCursors?: (string | null)[]) {
+    if (targetCursors) pendingCursors = [...targetCursors];
     const seq = ++listSeq;
     state.loading = true;
-    const cursors = targetCursors ?? state.cursors;
+    const cursors = targetCursors ?? pendingCursors ?? state.cursors;
     const q = new URLSearchParams();
     if (state.phase !== "all") q.set("phase", state.phase);
     const trimmed = state.search.trim();
@@ -126,10 +128,14 @@ export function useJobs() {
     const page = await req<JobPage>("list", `/api/jobs?${q}`);
     if (seq !== listSeq) return;
     state.loading = false;
-    if (!page) return;
+    if (!page) {
+      pendingCursors = null;
+      return;
+    }
     if (!page.jobs.length && cursors.length > 1) {
       return void fetchList(cursors.slice(0, -1));
     }
+    pendingCursors = null;
     state.cursors = [...cursors];
     for (const j of page.jobs) notifyTransition(state.byId[j.id], j);
     const terminalIds = new Set(
@@ -195,6 +201,7 @@ export function useJobs() {
 
   function setSearch(value: string) {
     state.search = value;
+    pendingCursors = null;
     state.cursors = [null];
     state.next = null;
     if (searchTimer) clearTimeout(searchTimer);
@@ -338,6 +345,7 @@ export function useJobs() {
         clearTimeout(searchTimer);
         searchTimer = null;
       }
+      pendingCursors = null;
       state.phase = "all";
       state.search = "";
       state.cursors = [null];
@@ -350,6 +358,7 @@ export function useJobs() {
           clearTimeout(searchTimer);
           searchTimer = null;
         }
+        pendingCursors = null;
         state.phase = v;
         state.cursors = [null];
         state.next = null;

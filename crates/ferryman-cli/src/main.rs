@@ -48,7 +48,7 @@ struct Cli {
     subtitle_context: usize,
     #[arg(long)]
     no_cache: bool,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_cache")]
     cache_dir: Option<PathBuf>,
     #[arg(long, default_value_t = DEFAULT_REQUEST_TIMEOUT_SECONDS)]
     timeout: u64,
@@ -87,10 +87,20 @@ async fn main() -> Result<()> {
     ensure!(!target_lang.is_empty(), "--target must not be empty");
     ensure!(cli.timeout > 0, "--timeout must be greater than 0");
     ensure!(cli.limit != Some(0), "--limit must be greater than 0");
+    ensure!(
+        cli.subtitle_batch_size > 0,
+        "--subtitle-batch-size must be greater than 0"
+    );
     if cli.input.is_dir() && cli.output.is_some() {
         bail!("--output cannot be combined with a directory input; use --in-place or drop both");
     }
     if let Some(ref out) = cli.output {
+        let raw = out.as_os_str().to_string_lossy();
+        ensure!(
+            !raw.is_empty() && !raw.ends_with(std::path::MAIN_SEPARATOR) && !raw.ends_with('/'),
+            "--output must specify a file path, not an empty or directory path: {}",
+            out.display()
+        );
         ensure!(
             !out.is_dir(),
             "--output points to an existing directory: {}",

@@ -141,6 +141,8 @@ async function edit(model?: ModelInfo) {
   error.value = "";
   editing.value = true;
   await nextTick();
+  await nextTick();
+  if (!editing.value) return;
   form.value
     ?.querySelector<HTMLInputElement>(
       model ? 'input[name="api_name"]' : 'input[name="api_base_url"]',

@@ -11,7 +11,6 @@ use tokio_util::sync::CancellationToken;
 
 pub const BILINGUAL_OUTPUT_SUFFIX: &str = "bilingual";
 pub const TRANSLATED_OUTPUT_SUFFIX: &str = "translated";
-const BATCH_PROMPT_OVERHEAD_CHARS: usize = 512;
 
 #[derive(Clone)]
 pub struct BatchOpts {
@@ -179,7 +178,8 @@ async fn run_one_file(engine: &Engine, ctx: &BatchCtx, input: PathBuf) {
             .unwrap_or_else(|| suffixed_output_path(&input, ctx.opts.mode))
     };
     let mode = ctx.opts.mode;
-    let write_res = tokio::task::spawn_blocking(move || -> Result<()> {
+    let write_cancel = ctx.cancel.clone();
+    let write_res = tokio::task::spawn_blocking(move || -> Result<bool> {
         let parent = out_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -207,15 +207,19 @@ async fn run_one_file(engine: &Engine, ctx: &BatchCtx, input: PathBuf) {
             std::fs::set_permissions(&tmp_path, perms)
                 .with_context(|| format!("restore permissions on {}", out_path.display()))?;
         }
+        if write_cancel.is_cancelled() {
+            return Ok(false);
+        }
         tmp_path
             .persist(&out_path)
             .with_context(|| format!("rename into place {}", out_path.display()))?;
-        Ok(())
+        Ok(true)
     })
     .await;
     let mut st = ctx.state.lock().unwrap();
     match write_res {
-        Ok(Ok(())) => st.0.ok_files += 1,
+        Ok(Ok(true)) => st.0.ok_files += 1,
+        Ok(Ok(false)) => st.0.cancelled = true,
         Ok(Err(e)) => st.0.failed_files.push((input, format!("{e:#}"))),
         Err(e) => {
             st.0.failed_files
@@ -303,13 +307,25 @@ fn build_units(
                 if n == 0 {
                     break;
                 }
-                let ctx_start = i.saturating_sub(context);
+                let min_ctx = i.saturating_sub(context);
+                let (ctx_start, ctx_chars) = if prompt_char_budget > 0 {
+                    let max_ctx_chars = prompt_char_budget / 2;
+                    let mut start = i;
+                    let mut used = 0usize;
+                    while start > min_ctx {
+                        let next_len = segments[start - 1].text.len() + 1;
+                        if used + next_len > max_ctx_chars {
+                            break;
+                        }
+                        used += next_len;
+                        start -= 1;
+                    }
+                    (start, used)
+                } else {
+                    (min_ctx, 0)
+                };
                 let end = if prompt_char_budget > 0 {
-                    let mut chars = BATCH_PROMPT_OVERHEAD_CHARS
-                        + segments[ctx_start..i]
-                            .iter()
-                            .map(|s| s.text.len())
-                            .sum::<usize>();
+                    let mut chars = ctx_chars;
                     let mut sub = i;
                     while sub < i + n {
                         chars += segments[sub].text.len() + 16;
@@ -404,20 +420,35 @@ mod tests {
             "c".repeat(200).as_str(),
         ]);
         let mut budget = Some(2);
-        assert_eq!(
-            build_units(
-                &s,
-                Strategy::Batched {
-                    batch_size: 10,
-                    context: 1
-                },
-                &mut budget,
-                800
-            )
-            .len(),
-            2
+        let units = build_units(
+            &s,
+            Strategy::Batched {
+                batch_size: 10,
+                context: 1,
+            },
+            &mut budget,
+            350,
         );
+        assert_eq!(units.len(), 2);
         assert_eq!(budget, Some(0));
+        // Oversized context (200 chars > 350 / 2) is trimmed instead of blowing the budget.
+        match &units[1] {
+            Unit::Batch { context, .. } => assert!(context.is_empty()),
+            Unit::Single { .. } => panic!("expected batch unit"),
+        }
+
+        // Default discovered 2048/768 model (prompt_char_budget = 384) must still batch short cues.
+        let short = segs(&["Hello", "World", "How are you?", "Fine thanks."]);
+        let batched = build_units(
+            &short,
+            Strategy::Batched {
+                batch_size: 25,
+                context: 3,
+            },
+            &mut None,
+            384,
+        );
+        assert_eq!(batched.len(), 1);
         assert_eq!(
             build_units(&segs(&["x", "y"]), Strategy::Independent, &mut None, 0).len(),
             2

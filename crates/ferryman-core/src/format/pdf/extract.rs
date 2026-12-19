@@ -21,6 +21,32 @@ pub(super) fn rot(angle: f64, x: f64, y: f64) -> (f64, f64) {
     (x * c - y * s, x * s + y * c)
 }
 
+pub(super) fn angle_diff(a: f64, b: f64) -> f64 {
+    let mut d = (a - b) % std::f64::consts::TAU;
+    if d > std::f64::consts::PI {
+        d -= std::f64::consts::TAU;
+    } else if d < -std::f64::consts::PI {
+        d += std::f64::consts::TAU;
+    }
+    d.abs()
+}
+
+fn angle_bucket(angle: f64) -> i64 {
+    let norm = if angle <= -std::f64::consts::PI + 0.1 {
+        angle + std::f64::consts::TAU
+    } else {
+        angle
+    };
+    (norm / 0.2).round() as i64
+}
+
+fn is_rtl_char(c: char) -> bool {
+    matches!(
+        unicode_bidi::bidi_class(c),
+        unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL
+    )
+}
+
 pub(super) fn normalize_line(raw: &str) -> (String, bool) {
     let (mut out, mut chars, mut leader) = (
         String::with_capacity(raw.len()),
@@ -88,6 +114,7 @@ pub(super) struct GeoCollector {
     max_gap: f64,
     run_ws: f64,
     last_x1: f64,
+    rtl_run: bool,
 }
 
 impl GeoCollector {
@@ -100,7 +127,7 @@ impl GeoCollector {
             self.lines.push(RawLine {
                 text,
                 x0: self.x0,
-                x1: self.last_x1,
+                x1: self.last_x1.max(self.x0),
                 y: self.y,
                 size: self.size,
                 angle: self.angle,
@@ -112,7 +139,7 @@ impl GeoCollector {
             });
         }
         self.buf.clear();
-        (self.max_gap, self.run_ws) = (0.0, 0.0);
+        (self.max_gap, self.run_ws, self.rtl_run) = (0.0, 0.0, false);
     }
 }
 
@@ -176,7 +203,7 @@ impl OutputDev for GeoCollector {
         let size = size.clamp(0.5, 1000.0);
         let angle = trm.m12.atan2(trm.m11);
         let (x, y) = rot(-angle, trm.m31, trm.m32);
-        let adv = width * size;
+        let adv = width.max(0.0) * size;
         if !angle.is_finite()
             || !x.is_finite()
             || !y.is_finite()
@@ -187,28 +214,42 @@ impl OutputDev for GeoCollector {
         {
             return Ok(());
         }
-        let same = !self.buf.is_empty()
+        let same_baseline = !self.buf.is_empty()
             && (y - self.y).abs() <= size.max(self.size) * 0.35
-            && (angle - self.angle).abs() <= 0.1
-            && x >= self.last_x1 - size * 0.25
-            && x - self.last_x1 <= size * 1.7;
-        if !same {
+            && angle_diff(angle, self.angle) <= 0.1;
+        let same_ltr =
+            same_baseline && x >= self.last_x1 - size * 0.25 && x - self.last_x1 <= size * 1.7;
+        let rtl_gap = self.x0 - (x + adv);
+        let same_rtl = same_baseline
+            && !same_ltr
+            && rtl_gap >= -size * 0.25
+            && rtl_gap <= size * 1.7
+            && (self.rtl_run || self.buf.chars().any(is_rtl_char) || ch.chars().any(is_rtl_char));
+        if !same_ltr && !same_rtl {
             self.flush();
             (self.x0, self.y, self.size, self.angle) = (x, y, size, angle);
-        } else if ch == " " {
-            self.run_ws += adv + spacing;
+            self.last_x1 = x + adv;
+            self.rtl_run = ch.chars().any(is_rtl_char);
         } else {
-            let gap = x - self.last_x1;
-            if gap > size * 0.14 && !self.buf.ends_with(' ') {
-                self.buf.push(' ');
-                self.run_ws += gap;
+            if same_rtl {
+                self.rtl_run = true;
             }
-            self.max_gap = self.max_gap.max(self.run_ws);
-            self.run_ws = 0.0;
+            if ch == " " {
+                self.run_ws += adv + spacing;
+            } else {
+                let gap = if same_rtl { rtl_gap } else { x - self.last_x1 };
+                if gap > size * 0.14 && !self.buf.ends_with(' ') {
+                    self.buf.push(' ');
+                    self.run_ws += gap;
+                }
+                self.max_gap = self.max_gap.max(self.run_ws);
+                self.run_ws = 0.0;
+            }
+            self.x0 = self.x0.min(x);
+            self.last_x1 = self.last_x1.max(x + adv);
         }
         self.buf.push_str(ch);
         self.size = self.size.max(size);
-        self.last_x1 = x + adv;
         Ok(())
     }
     fn begin_word(&mut self) -> Result<(), pdf_extract::OutputError> {
@@ -376,7 +417,7 @@ fn can_continue(
 ) -> bool {
     let smax = l.size.max(b.size);
     (l.size - b.size).abs() <= 0.18 * smax
-        && (l.angle - b.angle).abs() <= 0.1
+        && angle_diff(l.angle, b.angle) <= 0.1
         && l.max_gap <= 6.0 * smax
         && b.max_gap <= 6.0 * smax
         && !is_page_num(&l.text)
@@ -460,7 +501,7 @@ fn sort_top_down(lines: &mut [RawLine]) {
     });
 }
 
-fn find_two_column_gutter(lines: &[RawLine], media: MediaBoxGeo) -> Option<f64> {
+pub(super) fn find_two_column_gutter(lines: &[RawLine], media: MediaBoxGeo) -> Option<f64> {
     let page_w = (media.2 - media.0).max(1.0);
     let min_x = media.0 + page_w * 0.25;
     let max_x = media.0 + page_w * 0.75;
@@ -513,8 +554,7 @@ fn sort_lines_reading_order(lines: &mut Vec<RawLine>, media: MediaBoxGeo) {
         if l.angle.abs() <= 0.1 {
             horiz.push(l);
         } else {
-            let bucket = (l.angle / 0.2).round() as i64;
-            rotated.entry(bucket).or_default().push(l);
+            rotated.entry(angle_bucket(l.angle)).or_default().push(l);
         }
     }
 
@@ -581,7 +621,7 @@ pub(super) fn build_paragraphs(lines: Vec<RawLine>, media: MediaBoxGeo) -> Vec<P
     let gutter = find_two_column_gutter(&lines, media);
     let col_key = |l: &RawLine| -> i64 {
         if l.angle.abs() > 0.1 {
-            return 100 + (l.angle / 0.2).round() as i64;
+            return 100 + angle_bucket(l.angle);
         }
         if let Some(g) = gutter {
             if l.x1 <= g {
@@ -593,8 +633,11 @@ pub(super) fn build_paragraphs(lines: Vec<RawLine>, media: MediaBoxGeo) -> Vec<P
         }
         0
     };
+    let mut keys: Vec<i64> = lines.iter().map(col_key).collect();
+    keys.sort_unstable();
+    keys.dedup();
     let mut cols_by_key: BTreeMap<i64, PageCols> = BTreeMap::new();
-    for key in [0, 1, 2] {
+    for key in keys {
         let subset: Vec<&RawLine> = lines.iter().filter(|l| col_key(l) == key).collect();
         if let Some(c) = page_cols(subset) {
             cols_by_key.insert(key, c);
@@ -619,26 +662,44 @@ pub(super) fn build_paragraphs(lines: Vec<RawLine>, media: MediaBoxGeo) -> Vec<P
 pub(super) fn merge_across_pages(pages: &mut [(MediaBoxGeo, Vec<Para>)]) {
     let cols: Vec<_> = pages
         .iter()
-        .map(|(_, ps)| page_cols(ps.iter().flat_map(|p| &p.lines)))
+        .map(|(_, ps)| {
+            page_cols(
+                ps.iter()
+                    .flat_map(|p| &p.lines)
+                    .filter(|l| l.angle.abs() <= 0.1),
+            )
+        })
         .collect();
     for i in 1..pages.len() {
         let (Some(pc), Some(cc)) = (cols[i - 1], cols[i]) else {
             continue;
         };
-        let merge = match (pages[i - 1].1.last(), pages[i].1.first()) {
-            (Some(p), Some(c)) => {
-                can_continue(p.lines.last().unwrap(), &c.lines[0], pc.x1, cc.x0, None)
-            }
-            _ => false,
+        let prev_idx = pages[i - 1]
+            .1
+            .iter()
+            .rposition(|p| p.lines[0].angle.abs() <= 0.1);
+        let next_idx = pages[i]
+            .1
+            .iter()
+            .position(|p| p.lines[0].angle.abs() <= 0.1);
+        let (Some(pi), Some(ni)) = (prev_idx, next_idx) else {
+            continue;
         };
+        let merge = can_continue(
+            pages[i - 1].1[pi].lines.last().unwrap(),
+            &pages[i].1[ni].lines[0],
+            pc.x1,
+            cc.x0,
+            None,
+        );
         if merge {
-            let text = pages[i].1[0].text.clone();
-            let prev = (i - 1, pages[i - 1].1.len() - 1);
+            let text = pages[i].1[ni].text.clone();
+            let prev = (i - 1, pi);
             let owner = pages[prev.0].1[prev.1].merged_into.unwrap_or(prev);
             let first = &mut pages[owner.0].1[owner.1];
             first.text = join_lines(&first.text, &text);
             first.translatable = first.text.chars().any(char::is_alphabetic);
-            pages[i].1[0].merged_into = Some(owner);
+            pages[i].1[ni].merged_into = Some(owner);
         }
     }
 }

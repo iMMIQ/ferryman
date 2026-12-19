@@ -129,6 +129,11 @@ pub(crate) fn read_entries<R: Read + Seek>(
     let mut seen = std::collections::HashSet::with_capacity(za.len());
     for i in 0..za.len() {
         let e = za.by_index(i)?;
+        let raw_name = e.name().context("decode archive entry name")?.into_owned();
+        ensure!(
+            is_safe_raw_entry_name(&raw_name),
+            "archive contains unsafe entry path"
+        );
         let Some(enclosed) = e.enclosed_name() else {
             anyhow::bail!("archive contains unsafe entry path");
         };
@@ -140,30 +145,46 @@ pub(crate) fn read_entries<R: Read + Seek>(
             })
             .collect::<Vec<_>>()
             .join("/");
-        let name = e.name().context("decode archive entry name")?.into_owned();
+        ensure!(!canonical.is_empty(), "archive contains unsafe entry path");
         ensure!(
-            seen.insert(canonical),
-            "archive contains duplicate entry: {name}"
+            seen.insert(canonical.clone()),
+            "archive contains duplicate entry: {raw_name}"
         );
         let (is_dir, method) = (e.is_dir(), e.compression());
         let cap = limits.entry_bytes.min(remaining);
         let mut data = Vec::new();
         e.take(cap.saturating_add(1))
             .read_to_end(&mut data)
-            .with_context(|| format!("decompress archive entry {name}"))?;
+            .with_context(|| format!("decompress archive entry {raw_name}"))?;
         ensure!(
             data.len() as u64 <= cap,
             "archive decompressed byte limit exceeded"
         );
         remaining -= data.len() as u64;
         entries.push(Entry {
-            name,
+            name: canonical,
             data,
             method,
             is_dir,
         });
     }
     Ok(entries)
+}
+
+fn is_safe_raw_entry_name(name: &str) -> bool {
+    if name.is_empty() || name.starts_with(['/', '\\']) || name.contains('\0') {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    for seg in name.split(['/', '\\']) {
+        if seg == ".." {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -217,18 +238,42 @@ mod tests {
             2
         );
 
-        // Unsafe entry paths (../) are rejected on load.
-        let mut unsafe_buf = Cursor::new(Vec::new());
+        // Unsafe entry paths (../, absolute, Windows drive prefix, internal ..) are rejected.
+        for bad_name in [
+            "../evil.txt",
+            "/etc/passwd",
+            "C:\\evil.txt",
+            "a/../evil.txt",
+        ] {
+            let mut unsafe_buf = Cursor::new(Vec::new());
+            {
+                let mut zw = ZipWriter::new(&mut unsafe_buf);
+                zw.start_file(bad_name, SimpleFileOptions::default())
+                    .unwrap();
+                zw.write_all(b"x").unwrap();
+                zw.finish().unwrap();
+            }
+            unsafe_buf.set_position(0);
+            let mut unsafe_za = ZipArchive::new(unsafe_buf).unwrap();
+            assert!(
+                read_entries(&mut unsafe_za, ArchiveLimits::default()).is_err(),
+                "expected rejection for {bad_name}"
+            );
+        }
+
+        // Valid non-canonical relative names are normalized to canonical forward-slash names.
+        let mut norm_buf = Cursor::new(Vec::new());
         {
-            let mut zw = ZipWriter::new(&mut unsafe_buf);
-            zw.start_file("../evil.txt", SimpleFileOptions::default())
+            let mut zw = ZipWriter::new(&mut norm_buf);
+            zw.start_file("./word\\document.xml", SimpleFileOptions::default())
                 .unwrap();
-            zw.write_all(b"x").unwrap();
+            zw.write_all(b"<doc/>").unwrap();
             zw.finish().unwrap();
         }
-        unsafe_buf.set_position(0);
-        let mut unsafe_za = ZipArchive::new(unsafe_buf).unwrap();
-        assert!(read_entries(&mut unsafe_za, ArchiveLimits::default()).is_err());
+        norm_buf.set_position(0);
+        let mut norm_za = ZipArchive::new(norm_buf).unwrap();
+        let norm_entries = read_entries(&mut norm_za, ArchiveLimits::default()).unwrap();
+        assert_eq!(norm_entries[0].name, "word/document.xml");
 
         // Canonical duplicate paths (word/document.xml vs ./word/document.xml) are rejected.
         let mut dup_buf = Cursor::new(Vec::new());

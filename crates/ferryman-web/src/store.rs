@@ -295,18 +295,42 @@ impl JobStore {
         .await
     }
 
-    pub(crate) async fn count_custom_models(&self, owner: String) -> Result<usize> {
-        self.call(move |c| {
-            let n: i64 = c.query_row(
-                "SELECT COUNT(*) FROM model_sources WHERE owner=?1 AND source='custom'",
-                [owner],
+    pub(crate) async fn save_custom_model(
+        &self,
+        owner: String,
+        mut model: StoredModel,
+        max_custom: usize,
+    ) -> Result<bool> {
+        let cipher = self.cipher.clone();
+        self.tx(move |tx| {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM model_sources WHERE owner=?1 AND id=?2)",
+                params![owner, model.info.target.id],
                 |r| r.get(0),
             )?;
-            Ok(n as usize)
+            if !exists {
+                let count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM model_sources WHERE owner=?1 AND source='custom'",
+                    [&owner],
+                    |r| r.get(0),
+                )?;
+                if count as usize >= max_custom {
+                    return Ok(false);
+                }
+            }
+            model.api_key = cipher.encrypt(&model.api_key)?;
+            let def = serde_json::to_string(&model)?;
+            tx.execute(
+                "INSERT INTO model_sources(owner,id,source,definition) VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(owner,id) DO UPDATE SET source=excluded.source,definition=excluded.definition",
+                params![owner, model.info.target.id, model.info.source, def],
+            )?;
+            Ok(true)
         })
         .await
     }
 
+    #[cfg(feature = "lazycat")]
     pub(crate) async fn save_models(
         &self,
         owner: String,

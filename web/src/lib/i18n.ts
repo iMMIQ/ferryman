@@ -194,6 +194,7 @@ const zh = {
     "已译 {translated}/{total} · 已处理 {completed} · 未译 {failed}",
   "jobs.copyError": "复制诊断",
   "jobs.copied": "已复制到剪贴板",
+  "jobs.copyFailed": "复制失败，请手动选中复制",
   "jobs.deleteConfirmText":
     "删除这条记录及任务内文件？保存到文稿或网盘的结果不会删除。",
   "jobs.confirmDelete": "确认删除",
@@ -519,6 +520,7 @@ const en: Record<MessageKey, string> = {
     "Translated {translated}/{total} · Processed {completed} · Failed {failed}",
   "jobs.copyError": "Copy log",
   "jobs.copied": "Copied to clipboard",
+  "jobs.copyFailed": "Copy failed; please select and copy manually",
   "jobs.deleteConfirmText":
     "Delete this job record and internal files? Files saved to Documents or Drive are kept.",
   "jobs.confirmDelete": "Confirm delete",
@@ -846,6 +848,7 @@ const ja: Record<MessageKey, string> = {
     "翻訳済み {translated}/{total} · 処理済み {completed} · 未訳 {failed}",
   "jobs.copyError": "ログをコピー",
   "jobs.copied": "クリップボードにコピーしました",
+  "jobs.copyFailed": "コピーに失敗しました。手動で選択してコピーしてください",
   "jobs.deleteConfirmText":
     "この履歴とタスク内ファイルを削除しますか？ドキュメントやドライブへ保存済みの結果は削除されません。",
   "jobs.confirmDelete": "削除を確定",

@@ -116,11 +116,17 @@ fn ignorable(ch: char) -> bool {
 
 fn normalize_pdf_text(text: &str, keep_newlines: bool) -> String {
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
             '\t' => out.push(' '),
-            '\n' if keep_newlines => out.push('\n'),
-            '\n' => out.push(' '),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(if keep_newlines { '\n' } else { ' ' });
+            }
+            '\n' | '\u{2028}' | '\u{2029}' => out.push(if keep_newlines { '\n' } else { ' ' }),
             c if c.is_control() => {}
             c => out.push(c),
         }

@@ -130,10 +130,11 @@ impl PlainDoc {
                     out.push(format!("{}{clean}", c.framing));
                 }
                 (PlainKind::Txt, Some(t)) => {
+                    let clean = t.replace("\r\n", "\n").replace('\r', "\n");
                     if bi {
                         out.push(format!("{}{}", c.framing, c.text));
                     }
-                    out.push(format!("{}{t}", c.framing));
+                    out.push(format!("{}{clean}", c.framing));
                 }
             }
         }
@@ -469,5 +470,13 @@ mod tests {
         );
         assert_eq!(ass_draw.segments().len(), 1);
         assert_eq!(ass_draw.segments()[0].text, "Hello");
+
+        // Plain TXT normalizes CRLF/CR in translations to LF.
+        let txt_cr = PlainDoc::parse("Hello\n", PlainKind::Txt);
+        let txt_cr_out = txt_cr.render(
+            &HashMap::from([(txt_cr.segments()[0].id, "第一行\r\n第二行\r第三行".into())]),
+            OutputMode::Replace,
+        );
+        assert_eq!(txt_cr_out, "第一行\n第二行\n第三行\n");
     }
 }

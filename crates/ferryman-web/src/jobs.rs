@@ -345,11 +345,16 @@ pub(super) async fn create_job(
         TranslationSettings::default(),
     );
     let mut fields = 0usize;
-    while let Some(mut f) = mp
-        .next_field()
-        .await
-        .map_err(|e| AppError::bad(format!("malformed multipart body: {e}")))?
-    {
+    while let Some(mut f) = mp.next_field().await.map_err(|e| {
+        if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            AppError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("upload exceeds {MAX_UPLOAD_BYTES} bytes"),
+            )
+        } else {
+            AppError::bad(format!("malformed multipart body: {e}"))
+        }
+    })? {
         fields += 1;
         if fields > MAX_MULTIPART_FIELDS {
             return Err(AppError::bad("too many multipart fields"));
@@ -357,6 +362,9 @@ pub(super) async fn create_job(
         match f.name().unwrap_or_default() {
             "file" if filename.is_none() => {
                 let orig = f.file_name().unwrap_or("document").to_string();
+                if orig.len() > 1024 {
+                    return Err(AppError::bad("filename is too long"));
+                }
                 if Format::from_path(FsPath::new(&orig)).is_err() {
                     return Err(AppError::bad("unsupported document format"));
                 }
@@ -364,7 +372,16 @@ pub(super) async fn create_job(
                     .await
                     .map_err(AppError::internal)?;
                 let mut written = 0u64;
-                while let Some(c) = f.chunk().await.map_err(AppError::bad)? {
+                while let Some(c) = f.chunk().await.map_err(|e| {
+                    if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                        AppError::new(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            format!("upload exceeds {MAX_UPLOAD_BYTES} bytes"),
+                        )
+                    } else {
+                        AppError::bad(e)
+                    }
+                })? {
                     written += c.len() as u64;
                     if written > MAX_UPLOAD_BYTES {
                         return Err(AppError::new(
@@ -679,16 +696,26 @@ async fn directory_jobs(
             sk_gen += 1;
             Some("已生成的译文，不重复翻译")
         } else {
-            match tokio::fs::symlink_metadata(&save_to).await {
-                Ok(_) if !overwrite => {
-                    sk_ex += 1;
-                    Some("输出文件已存在，不会覆盖")
+            match verify_safe_existing_parent(&save_root, &save_to).await {
+                Ok(Some(safe_parent)) => {
+                    let safe_target = safe_parent.join(save_to.file_name().unwrap_or_default());
+                    match tokio::fs::symlink_metadata(&safe_target).await {
+                        Ok(_) if !overwrite => {
+                            sk_ex += 1;
+                            Some("输出文件已存在，不会覆盖")
+                        }
+                        Ok(_) => None,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(_) => {
+                            sk_incompat += 1;
+                            Some("输出路径无效或文件名过长")
+                        }
+                    }
                 }
-                Ok(_) => None,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Ok(None) => None,
                 Err(_) => {
                     sk_incompat += 1;
-                    Some("输出路径无效或文件名过长")
+                    Some("输出路径无效或包含不安全的符号链接")
                 }
             }
         };

@@ -83,8 +83,25 @@ async fn main() -> Result<()> {
         .without_time()
         .init();
     let cli = Cli::parse();
+    let target_lang = cli.target.trim().to_string();
+    ensure!(!target_lang.is_empty(), "--target must not be empty");
+    ensure!(cli.timeout > 0, "--timeout must be greater than 0");
     if cli.input.is_dir() && cli.output.is_some() {
         bail!("--output cannot be combined with a directory input; use --in-place or drop both");
+    }
+    if let Some(ref out) = cli.output {
+        ensure!(
+            !out.is_dir(),
+            "--output points to an existing directory: {}",
+            out.display()
+        );
+        if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+            ensure!(
+                parent.is_dir(),
+                "--output parent directory does not exist: {}",
+                parent.display()
+            );
+        }
     }
     let inputs = if cli.input.is_dir() {
         let files = collect_inputs(&cli.input)?;
@@ -109,12 +126,12 @@ async fn main() -> Result<()> {
         .api_key
         .or_else(|| std::env::var("FERRYMAN_API_KEY").ok())
         .filter(|k| !k.is_empty());
-    let client = build_translation_client(Duration::from_secs(cli.timeout), None)?;
+    let client = build_translation_client(Duration::from_secs(cli.timeout), api_key.as_deref())?;
     let cache = (!cli.no_cache)
         .then(|| Cache::open(cli.cache_dir.or_else(default_cache_dir)))
         .flatten();
     let prompt_char_budget = target.prompt_char_budget();
-    let engine = Engine::new(client, target, cli.target, cache).with_api_key(api_key);
+    let engine = Engine::new(client, target, target_lang, cache);
 
     let pb = ProgressBar::new(0);
     pb.set_style(

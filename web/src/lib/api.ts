@@ -1,3 +1,5 @@
+import { t } from "../composables/useI18n";
+
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -35,23 +37,24 @@ export async function api<T>(
       try {
         body = await res.json();
       } catch {
-        throw new ApiError("服务返回了无效的 JSON 数据。", "contract");
+        throw new ApiError(t("api.invalidJson"), "contract");
       }
     }
     if (!res.ok)
       throw new ApiError(
-        body?.error || `请求失败 (${res.status})`,
+        body?.error || t("api.requestFailed", { status: res.status }),
         "http",
         res.status,
       );
     if (res.status !== 204 && body === null)
-      throw new ApiError("服务返回了非预期的数据，请刷新后重试。", "contract");
+      throw new ApiError(t("api.unexpectedResponse"), "contract");
     return body as T;
   } catch (e) {
-    if (timedOut) throw new ApiError("请求超时，请重试。", "timeout");
-    if (ctrl.signal.aborted) throw new DOMException("请求已取消", "AbortError");
+    if (timedOut) throw new ApiError(t("api.timeout"), "timeout");
+    if (ctrl.signal.aborted)
+      throw new DOMException(t("api.cancelled"), "AbortError");
     if (e instanceof ApiError) throw e;
-    throw new ApiError("连接中断，请检查网络后重试。", "network");
+    throw new ApiError(t("api.network"), "network");
   } finally {
     clearTimeout(timer);
     options.signal?.removeEventListener("abort", abort);
@@ -92,27 +95,23 @@ export function uploadForm(
           if (typeof id !== "string" || !id.trim()) throw 0;
           return resolve(id);
         } catch {
-          return reject(
-            new Error(
-              "服务未返回有效的任务记录，提交结果尚未确认；请先刷新任务列表核实。",
-            ),
-          );
+          return reject(new Error(t("api.uploadUnconfirmed")));
         }
       }
-      let msg = `上传失败 (${xhr.status})`;
+      let msg = t("api.uploadFailed", { status: xhr.status });
       try {
         msg = JSON.parse(xhr.responseText).error || msg;
       } catch {}
       reject(new Error(msg));
     });
     xhr.addEventListener("error", () =>
-      reject(new Error("上传连接中断，请重试。")),
+      reject(new Error(t("api.uploadNetwork"))),
     );
     xhr.addEventListener("timeout", () =>
-      reject(new Error("上传超时，请重试。")),
+      reject(new Error(t("api.uploadTimeout"))),
     );
     xhr.addEventListener("abort", () =>
-      reject(new Error("已取消上传；已经加入队列的任务不会取消。")),
+      reject(new Error(t("api.uploadAborted"))),
     );
     xhr.send(form);
   });

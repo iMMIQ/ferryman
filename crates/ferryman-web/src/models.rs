@@ -231,6 +231,40 @@ pub(super) async fn delete(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_unspecified() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_unspecified()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_unspecified() || v4.is_link_local())
+        }
+    }
+}
+
+async fn validate_probe_destination(base_url: &str) -> Result<()> {
+    let url = reqwest::Url::parse(base_url)?;
+    let host = url.host_str().context("API 地址缺少主机名")?;
+    let host_lower = host.to_ascii_lowercase();
+    ensure!(
+        host_lower != "metadata.google.internal" && host_lower != "metadata",
+        "禁止访问元数据服务地址"
+    );
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        ensure!(!is_blocked_ip(ip), "禁止访问链路本地或未指定地址");
+        return Ok(());
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
+        for addr in addrs {
+            ensure!(!is_blocked_ip(addr.ip()), "禁止访问链路本地或未指定地址");
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn probe(
     State(s): State<AppState>,
     id: UserIdentity,
@@ -238,6 +272,7 @@ pub(super) async fn probe(
 ) -> AppResult {
     let res: Result<ProbeResponse> = async {
         let base_url = normalize_base_url(&r.base_url)?;
+        validate_probe_destination(&base_url).await?;
         let mut key = r.api_key.clone().unwrap_or_default();
         if r.api_key.is_none()
             && let Some(mid) = &r.id
@@ -247,7 +282,10 @@ pub(super) async fn probe(
         {
             key = saved.api_key;
         }
-        let resp = authorized(s.config.client.get(format!("{base_url}/models")), &key)
+        let models_base = base_url
+            .strip_suffix("/chat/completions")
+            .unwrap_or(&base_url);
+        let resp = authorized(s.config.client.get(format!("{models_base}/models")), &key)
             .send()
             .await
             .context("无法连接模型 API")?;
@@ -288,11 +326,15 @@ fn authorized(req: reqwest::RequestBuilder, key: &str) -> reqwest::RequestBuilde
 }
 
 async fn health_metadata(client: &reqwest::Client, base_url: &str, key: &str) -> Result<Value> {
+    let parsed = reqwest::Url::parse(base_url)?;
+    let path = parsed.path().trim_end_matches('/');
+    let same_scope = path.is_empty() || path == "/v1" || path == "/chat/completions";
+    let health_key = if same_scope { key } else { "" };
     let resp = authorized(
         client
-            .get(reqwest::Url::parse(base_url)?.join("/health")?)
+            .get(parsed.join("/health")?)
             .timeout(Duration::from_secs(3)),
-        key,
+        health_key,
     )
     .send()
     .await?;
@@ -391,19 +433,19 @@ async fn discover_models(
                 .host_str()
                 .is_some_and(|h| h.starts_with("app.") && h.ends_with(".lzcx"))
             {
-                let ticket = headers
-                    .get("x-hc-user-ticket")
-                    .cloned()
-                    .or_else(|| {
-                        state.delegate_tickets.try_lock().ok().and_then(|m| {
-                            m.get(&id.owner)
-                                .filter(|(_, t)| t.elapsed() < Duration::from_secs(900))
-                                .map(|(v, _)| v.clone())
-                        })
-                    })
-                    .context(
-                        "尚未获得微服用户授权，请通过懒猫客户端重新打开应用，或配置自定义 API",
-                    )?;
+                let ticket = match headers.get("x-hc-user-ticket").cloned() {
+                    Some(t) => t,
+                    None => state
+                        .delegate_tickets
+                        .lock()
+                        .await
+                        .get(&id.owner)
+                        .filter(|(_, t)| t.elapsed() < Duration::from_secs(900))
+                        .map(|(v, _)| v.clone())
+                        .context(
+                            "尚未获得微服用户授权，请通过懒猫客户端重新打开应用，或配置自定义 API",
+                        )?,
+                };
                 r = r.header("X-HC-USER-TICKET", ticket);
             }
             r
@@ -476,7 +518,7 @@ async fn discover_models(
             adapter,
             context_length: 2048,
             max_output_tokens: 768,
-            concurrency: 0,
+            concurrency: 1,
         };
         if target.validate().is_err() {
             invalid = true;
@@ -526,10 +568,11 @@ async fn discover_models(
                     .pointer("/scheduler/max_active")
                     .and_then(Value::as_u64)
                     .and_then(|v| u32::try_from(v).ok())
-                    .filter(|&v| v > 0);
+                    .filter(|&v| v > 0 && (v as usize) <= tokio::sync::Semaphore::MAX_PERMITS);
                 if let Some(lim) = m.info.server_max_active {
-                    m.info.target.concurrency = lim as usize;
-                    state.request_limits.for_model(&m.info.target, lim as usize);
+                    let lim_usize = (lim as usize).min(tokio::sync::Semaphore::MAX_PERMITS);
+                    m.info.target.concurrency = lim_usize;
+                    state.request_limits.for_model(&m.info.target, lim_usize);
                 }
                 if let Some(ctx) = h["max_context"]
                     .as_u64()

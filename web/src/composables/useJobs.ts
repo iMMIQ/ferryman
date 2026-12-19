@@ -5,6 +5,13 @@ import { t } from "./useI18n";
 import { useToast } from "./useToast";
 import type { Job, JobPage, Phase, PhaseCounts } from "../lib/types";
 
+const isStaleActive = (cand: Job, known: Job | undefined) =>
+  !!known &&
+  (cand.updated_at < known.updated_at ||
+    (terminal(known) &&
+      !terminal(cand) &&
+      cand.updated_at <= known.updated_at));
+
 export function useJobs() {
   const toast = useToast();
   const state = reactive({
@@ -35,11 +42,17 @@ export function useJobs() {
   let hadSseDisconnect = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let listSeq = 0;
   let disposed = false;
 
   const mergeLive = (items: Job[]) => {
     const live = new Map(state.activeJobs.map((j) => [j.id, j]));
-    return items.map((j) => live.get(j.id) ?? j);
+    return items.map((j) => {
+      const l = live.get(j.id);
+      if (!l || terminal(j) || isStaleActive(l, j)) return j;
+      return l;
+    });
   };
   const trackStart = (prev: Job | undefined, next: Job) => {
     if (terminal(next)) {
@@ -50,7 +63,9 @@ export function useJobs() {
   };
   const remember = (items: Job[]) =>
     items.forEach((j) => {
-      trackStart(state.byId[j.id], j);
+      const prev = state.byId[j.id];
+      if (isStaleActive(j, prev)) return;
+      trackStart(prev, j);
       state.byId[j.id] = j;
     });
 
@@ -98,6 +113,7 @@ export function useJobs() {
   }
 
   async function fetchList() {
+    const seq = ++listSeq;
     state.loading = true;
     const q = new URLSearchParams();
     if (state.phase !== "all") q.set("phase", state.phase);
@@ -106,6 +122,7 @@ export function useJobs() {
     const cur = state.cursors.at(-1);
     if (cur) q.set("cursor", cur);
     const page = await req<JobPage>("list", `/api/jobs?${q}`);
+    if (seq !== listSeq) return;
     state.loading = false;
     if (!page) return;
     if (!page.jobs.length && state.cursors.length > 1) {
@@ -113,6 +130,12 @@ export function useJobs() {
       return void fetchList();
     }
     for (const j of page.jobs) notifyTransition(state.byId[j.id], j);
+    const terminalIds = new Set(
+      page.jobs.filter((j) => terminal(j)).map((j) => j.id),
+    );
+    if (terminalIds.size) {
+      state.activeJobs = state.activeJobs.filter((j) => !terminalIds.has(j.id));
+    }
     state.jobs = mergeLive(page.jobs);
     state.total = page.total;
     state.counts = page.counts ?? null;
@@ -126,14 +149,15 @@ export function useJobs() {
     const res = await req<{ jobs: Job[] }>("active", "/api/jobs/active");
     if (!res) return;
     const prev = state.activeJobs;
-    state.activeJobs = res.jobs;
-    remember(res.jobs);
-    const live = new Map(res.jobs.map((j) => [j.id, j]));
+    const fresh = res.jobs.filter((j) => !isStaleActive(j, state.byId[j.id]));
+    state.activeJobs = fresh;
+    remember(fresh);
+    const live = new Map(fresh.map((j) => [j.id, j]));
     const changed =
       prev.some(
         (j) => !live.has(j.id) || phase(j) !== phase(live.get(j.id)!),
       ) ||
-      res.jobs.some((j) => !prev.some((o) => o.id === j.id)) ||
+      fresh.some((j) => !prev.some((o) => o.id === j.id)) ||
       state.jobs.some((j) => !terminal(j) && !live.has(j.id));
     state.jobs = mergeLive(state.jobs);
     if (changed) void fetchList();
@@ -165,6 +189,7 @@ export function useJobs() {
   function setSearch(value: string) {
     state.search = value;
     state.cursors = [null];
+    state.next = null;
     if (searchTimer) clearTimeout(searchTimer);
     searchTimer = setTimeout(() => void fetchList(), 200);
   }
@@ -196,17 +221,21 @@ export function useJobs() {
     }
   }
 
-  const onVis = () => !document.hidden && void refresh();
-  onMounted(() => {
-    void refresh();
-    document.addEventListener("visibilitychange", onVis);
-    if (typeof EventSource === "undefined") {
+  function connectSse() {
+    if (disposed || typeof EventSource === "undefined") {
       state.sseState = "polling";
       return;
     }
+    if (sse && sse.readyState !== EventSource.CLOSED) return;
+    if (sseReconnectTimer) {
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
     try {
-      sse = new EventSource("/api/jobs/events");
-      sse.addEventListener("open", () => {
+      const next = new EventSource("/api/jobs/events");
+      sse = next;
+      next.addEventListener("open", () => {
+        if (sse !== next) return;
         const reconnected = hadSseDisconnect;
         hadSseDisconnect = false;
         sseLive = true;
@@ -214,14 +243,19 @@ export function useJobs() {
         if (reconnected) void refresh();
         else schedulePoll();
       });
-      sse.addEventListener("error", () => {
+      next.addEventListener("error", () => {
+        if (sse !== next) return;
         hadSseDisconnect = true;
         sseLive = false;
         state.sseState = "polling";
         schedulePoll();
+        if (next.readyState === EventSource.CLOSED && !disposed) {
+          sse = null;
+          sseReconnectTimer = setTimeout(() => connectSse(), 5000);
+        }
       });
-      sse.addEventListener("resync", () => void refresh());
-      sse.addEventListener("job", (m) => {
+      next.addEventListener("resync", () => void refresh());
+      next.addEventListener("job", (m) => {
         try {
           const ev = JSON.parse((m as MessageEvent).data);
           if (ev.type === "deleted") {
@@ -246,12 +280,25 @@ export function useJobs() {
       sseLive = false;
       state.sseState = "polling";
     }
+  }
+
+  const onVis = () => {
+    if (!document.hidden) {
+      connectSse();
+      void refresh();
+    }
+  };
+  onMounted(() => {
+    void refresh();
+    document.addEventListener("visibilitychange", onVis);
+    connectSse();
   });
 
   onUnmounted(() => {
     disposed = true;
     if (timer) clearTimeout(timer);
     if (searchTimer) clearTimeout(searchTimer);
+    if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
     document.removeEventListener("visibilitychange", onVis);
     Object.values(ctrls).forEach((c) => c?.abort());
     sse?.close();
@@ -262,15 +309,25 @@ export function useJobs() {
     refresh,
     setSearch,
     first: async () => {
+      if (searchTimer) {
+        clearTimeout(searchTimer);
+        searchTimer = null;
+      }
       state.phase = "all";
       state.search = "";
       state.cursors = [null];
+      state.next = null;
       await refresh();
     },
     filter: (v: Phase) => {
       if (state.phase !== v) {
+        if (searchTimer) {
+          clearTimeout(searchTimer);
+          searchTimer = null;
+        }
         state.phase = v;
         state.cursors = [null];
+        state.next = null;
         void fetchList();
       }
     },

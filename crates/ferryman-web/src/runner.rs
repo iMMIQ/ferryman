@@ -28,19 +28,50 @@ async fn mutate_emit(
 
 pub(super) async fn job_worker(state: AppState, shutdown: CancellationToken) {
     let mut active = JoinSet::new();
-    let mut active_outputs: HashMap<tokio::task::Id, PathBuf> = HashMap::new();
+    let mut active_tasks: HashMap<tokio::task::Id, (Uuid, Option<PathBuf>)> = HashMap::new();
+    let mut run_seq = 0u64;
     loop {
+        let mut claim_backoff = false;
         while !shutdown.is_cancelled() && active.len() < MAX_ACTIVE_JOBS {
-            let busy: HashSet<PathBuf> = active_outputs.values().cloned().collect();
-            let Ok(Some(entry)) = state.store.claim_next(busy).await else {
-                break;
+            let busy: HashSet<PathBuf> = active_tasks
+                .values()
+                .filter_map(|(_, p)| p.clone())
+                .collect();
+            let busy_ids: HashSet<Uuid> = state.running.lock().await.keys().copied().collect();
+            let entry = match state.store.claim_next(busy, busy_ids).await {
+                Ok(Some(e)) => e,
+                Ok(None) => break,
+                Err(err) => {
+                    warn!(%err, "claim_next failed; retrying after backoff");
+                    claim_backoff = true;
+                    break;
+                }
             };
             let (id, save_to, cancel) = (
                 entry.record.id,
                 entry.save_to.clone(),
                 CancellationToken::new(),
             );
-            state.running.lock().await.insert(id, cancel.clone());
+            run_seq = run_seq.wrapping_add(1);
+            let seq = run_seq;
+            {
+                let mut running = state.running.lock().await;
+                if running.contains_key(&id) {
+                    continue;
+                }
+                running.insert(id, (seq, cancel.clone()));
+            }
+            let still_starting = matches!(
+                state.store.get(entry.owner.clone(), id).await,
+                Ok(Some(ref cur)) if cur.record.status == JobStatus::StartingModel
+            );
+            if !still_starting {
+                let mut running = state.running.lock().await;
+                if running.get(&id).is_some_and(|(s, _)| *s == seq) {
+                    running.remove(&id);
+                }
+                continue;
+            }
             state.events.emit_updated(&entry.owner, &entry.record);
             let st = state.clone();
             let sd = shutdown.clone();
@@ -62,11 +93,12 @@ pub(super) async fn job_worker(state: AppState, shutdown: CancellationToken) {
                     })
                     .await;
                 }
-                st.running.lock().await.remove(&id);
+                let mut running = st.running.lock().await;
+                if running.get(&id).is_some_and(|(s, _)| *s == seq) {
+                    running.remove(&id);
+                }
             });
-            if let Some(p) = save_to {
-                active_outputs.insert(task.id(), p);
-            }
+            active_tasks.insert(task.id(), (id, save_to));
         }
         if shutdown.is_cancelled() && active.is_empty() {
             break;
@@ -74,9 +106,25 @@ pub(super) async fn job_worker(state: AppState, shutdown: CancellationToken) {
         tokio::select! {
             _ = shutdown.cancelled(), if !shutdown.is_cancelled() => {}
             _ = state.notify.notified(), if !shutdown.is_cancelled() => {}
+            _ = tokio::time::sleep(Duration::from_secs(1)), if claim_backoff && !shutdown.is_cancelled() => {}
             res = active.join_next_with_id(), if !active.is_empty() => match res {
-                Some(Ok((tid, ()))) => { active_outputs.remove(&tid); }
-                Some(Err(e)) => { active_outputs.remove(&e.id()); warn!(%e, "job task panicked"); }
+                Some(Ok((tid, ()))) => { active_tasks.remove(&tid); }
+                Some(Err(e)) => {
+                    warn!(%e, "job task panicked");
+                    if let Some((jid, _)) = active_tasks.remove(&e.id()) {
+                        state.running.lock().await.remove(&jid);
+                        let _ = mutate_emit(&state, jid, |entry| {
+                            if !entry.record.status.is_terminal() {
+                                entry.record.status = JobStatus::Failed;
+                                entry.record.error = Some("internal job worker error".into());
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .await;
+                    }
+                }
                 None => {}
             }
         }

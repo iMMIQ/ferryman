@@ -94,6 +94,9 @@ async fn run_one_file(engine: &Engine, ctx: &BatchCtx, input: PathBuf) {
             return;
         };
         let cur = *ctx.budget.lock().unwrap();
+        if cur == Some(0) {
+            return;
+        }
         let Some(res) = ctx
             .cancel
             .run_until_cancelled(parse_file(input.clone(), ctx.opts.clone(), cur))
@@ -118,9 +121,10 @@ async fn run_one_file(engine: &Engine, ctx: &BatchCtx, input: PathBuf) {
             }
         }
     };
+    let attempted: usize = units.iter().map(Unit::attempted).sum();
     {
         let mut st = ctx.state.lock().unwrap();
-        st.1.total += units.iter().map(Unit::attempted).sum::<usize>();
+        st.1.total += attempted;
         (ctx.on_progress)(st.1.clone());
     }
 
@@ -155,6 +159,15 @@ async fn run_one_file(engine: &Engine, ctx: &BatchCtx, input: PathBuf) {
         ctx.state.lock().unwrap().0.cancelled = true;
         return;
     }
+    if attempted > 0 && pairs.is_empty() {
+        ctx.state
+            .lock()
+            .unwrap()
+            .0
+            .failed_files
+            .push((input, "all translation requests failed".into()));
+        return;
+    }
 
     pairs.sort_by_key(|(id, _)| *id);
     let out_path = if ctx.opts.in_place {
@@ -165,20 +178,31 @@ async fn run_one_file(engine: &Engine, ctx: &BatchCtx, input: PathBuf) {
             .clone()
             .unwrap_or_else(|| suffixed_output_path(&input, ctx.opts.mode))
     };
-    let (in_place, mode) = (ctx.opts.in_place, ctx.opts.mode);
+    let use_atomic = ctx.opts.in_place || same_file_path(&input, &out_path);
+    let mode = ctx.opts.mode;
     let write_res = tokio::task::spawn_blocking(move || -> Result<()> {
-        let target = if in_place {
+        let target = if use_atomic {
             let mut n = out_path.file_name().unwrap_or_default().to_os_string();
             n.push(".ferryman-tmp");
             out_path.with_file_name(n)
         } else {
             out_path.clone()
         };
-        doc.write(&pairs, &target, mode)
-            .with_context(|| format!("write {}", target.display()))?;
-        if in_place {
-            std::fs::rename(&target, &out_path)
-                .with_context(|| format!("rename into place {}", out_path.display()))?;
+        if let Err(e) = doc
+            .write(&pairs, &target, mode)
+            .with_context(|| format!("write {}", target.display()))
+        {
+            if use_atomic {
+                let _ = std::fs::remove_file(&target);
+            }
+            return Err(e);
+        }
+        if use_atomic
+            && let Err(e) = std::fs::rename(&target, &out_path)
+                .with_context(|| format!("rename into place {}", out_path.display()))
+        {
+            let _ = std::fs::remove_file(&target);
+            return Err(e);
         }
         Ok(())
     })
@@ -201,6 +225,16 @@ pub async fn run_batch_controlled(
     cancel: CancellationToken,
     on_progress: ProgressCallback,
 ) -> BatchSummary {
+    if inputs.len() > 1 && opts.output.is_some() {
+        let mut summary = BatchSummary::default();
+        for input in inputs {
+            summary.failed_files.push((
+                input,
+                "--output cannot be combined with multiple input files".into(),
+            ));
+        }
+        return summary;
+    }
     let concurrency = engine.concurrency().max(1);
     let ctx = BatchCtx {
         unit_sem: Semaphore::new(concurrency),
@@ -298,11 +332,21 @@ fn build_units(
     units
 }
 
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 pub fn collect_inputs(root: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for entry in walkdir::WalkDir::new(root)
         .follow_links(false)
-        .follow_root_links(false)
+        .follow_root_links(true)
     {
         let entry = entry.with_context(|| format!("walk {}", root.display()))?;
         if entry.file_type().is_file()

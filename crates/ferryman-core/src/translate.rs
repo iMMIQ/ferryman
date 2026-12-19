@@ -227,19 +227,29 @@ pub(crate) async fn translate_batch_using(
     target: &str,
 ) -> Vec<Option<String>> {
     let prompt = client.batch_prompt(cues, context, target);
-    let (mut best, mut best_n, mut last_err, mut retry_after, mut overflow, mut fatal) =
-        (vec![None; cues.len()], 0, String::new(), None, false, false);
+    let (mut best, mut best_n, mut last_err, mut retry_after, mut overflow, mut fatal, mut got_ok) = (
+        vec![None; cues.len()],
+        0,
+        String::new(),
+        None,
+        false,
+        false,
+        false,
+    );
     for attempt in 0..MAX_ATTEMPTS {
         if attempt > 0 {
             tokio::time::sleep(retry_delay(attempt, retry_after)).await;
         }
         match client.post(&prompt).await {
             ChatAttempt::Ok(c) => {
+                got_ok = true;
                 let parsed = parse_tagged(&c, cues.len());
-                let n = parsed.iter().filter(|x| x.is_some()).count();
-                if n > best_n {
-                    (best_n, best) = (n, parsed);
+                for (slot, item) in best.iter_mut().zip(parsed) {
+                    if slot.is_none() && item.is_some() {
+                        *slot = item;
+                    }
                 }
+                best_n = best.iter().filter(|x| x.is_some()).count();
                 if best_n == cues.len() {
                     break;
                 }
@@ -260,10 +270,13 @@ pub(crate) async fn translate_batch_using(
     if fatal {
         return best;
     }
-    if cues.len() - best_n >= 2 && cues.len() > 1 {
-        if best_n > 0 {
-            let missing_indices: Vec<usize> =
-                (0..cues.len()).filter(|&i| best[i].is_none()).collect();
+    let missing = cues.len() - best_n;
+    if missing > 0 && best_n > 0 {
+        let missing_indices: Vec<usize> = (0..cues.len()).filter(|&i| best[i].is_none()).collect();
+        if missing_indices.len() == 1 {
+            let idx = missing_indices[0];
+            best[idx] = translate_using(client, cues[idx], target).await.ok();
+        } else {
             let missing_cues: Vec<&str> = missing_indices.iter().map(|&i| cues[i]).collect();
             let recovered = Box::pin(translate_batch_using(
                 client,
@@ -277,15 +290,19 @@ pub(crate) async fn translate_batch_using(
                     best[idx] = tr;
                 }
             }
-            best
-        } else {
+        }
+        best
+    } else if best_n == 0 && (overflow || got_ok) {
+        if cues.len() > 1 {
             let (l, r) = cues.split_at(cues.len() / 2);
             let mut out = Box::pin(translate_batch_using(client, l, context, target)).await;
             out.extend(Box::pin(translate_batch_using(client, r, context, target)).await);
             out
+        } else if cues.len() == 1 {
+            vec![translate_using(client, cues[0], target).await.ok()]
+        } else {
+            best
         }
-    } else if overflow && cues.len() == 1 {
-        vec![translate_using(client, cues[0], target).await.ok()]
     } else {
         best
     }
@@ -377,13 +394,35 @@ fn sanitize_for_model(s: &str) -> String {
         let mut run = 1;
         while chars.peek() == Some(&c) {
             let next = chars.next().unwrap();
-            if run < 8 {
+            if c.is_ascii_digit() || run < 8 {
                 out.push(next);
                 run += 1;
             }
         }
     }
     out
+}
+
+fn find_next_cue_open(content: &str, current: u32, count: usize) -> Option<usize> {
+    let mut offset = 0;
+    while let Some(rel) = content[offset..].find("<c") {
+        let pos = offset + rel;
+        let after = &content[pos + 2..];
+        let dend = after
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(after.len());
+        if dend > 0
+            && after[dend..].starts_with('>')
+            && let Ok(m) = after[..dend].parse::<u32>()
+            && m != current
+            && m >= 1
+            && m as usize <= count
+        {
+            return Some(pos);
+        }
+        offset = pos + 2;
+    }
+    None
 }
 
 pub(crate) fn parse_tagged(resp: &str, count: usize) -> Vec<Option<String>> {
@@ -402,7 +441,8 @@ pub(crate) fn parse_tagged(resp: &str, count: usize) -> Vec<Option<String>> {
             continue;
         };
         let close = format!("</c{n}>");
-        match content.find(&close) {
+        let bound = find_next_cue_open(content, n, count).unwrap_or(content.len());
+        match content[..bound].rfind(&close) {
             Some(end) => {
                 let text = content[..end].trim();
                 if !text.is_empty() {
@@ -427,6 +467,11 @@ mod tests {
             vec![Some("一".into()), None, Some("三".into())]
         );
         assert_eq!(sanitize_for_model(&"あ".repeat(50)), "あ".repeat(8));
+        assert_eq!(sanitize_for_model("1000000000"), "1000000000");
+        assert_eq!(
+            parse_tagged("<c1>example </c1> tag</c1>\n<c2>second</c2>", 2),
+            vec![Some("example </c1> tag".into()), Some("second".into())]
+        );
         assert_eq!(
             split_at_language_boundary("First sentence. Second sentence.").unwrap(),
             ("First sentence. ".into(), "Second sentence.".into())
@@ -593,6 +638,41 @@ mod tests {
                 Some("T:three".into())
             ]
         );
+
+        // Missing exactly 1 cue out of 2 must still be recovered individually.
+        let one_missing_app = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let prompt = body["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap();
+                let reply = if prompt.contains("<c2>") {
+                    "<c1>T:first</c1>".to_string()
+                } else {
+                    "T:second".to_string()
+                };
+                (
+                    StatusCode::OK,
+                    json!({"choices":[{"message":{"content":reply},"finish_reason":"stop"}]})
+                        .to_string(),
+                )
+            }),
+        );
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let u2 = format!("http://{}/v1", l2.local_addr().unwrap());
+        let srv2 = tokio::spawn(async move { axum::serve(l2, one_missing_app).await.unwrap() });
+        let t2 = ModelTarget::from_endpoint(&u2, "m", 1);
+        let cc2 = ChatClient {
+            client: &http,
+            target: &t2,
+            api_key: None,
+            limit: None,
+        };
+        assert_eq!(
+            translate_batch_using(&cc2, &["first", "second"], &[], "zh").await,
+            vec![Some("T:first".into()), Some("T:second".into())]
+        );
+        srv2.abort();
         srv.abort();
     }
 }

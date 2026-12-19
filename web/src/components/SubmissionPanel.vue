@@ -20,6 +20,7 @@ import type {
 import { api, json, isCancelled, uploadForm } from "../lib/api";
 import {
   bytes,
+  fileExtension,
   pathLabel,
   errorText,
   outputName,
@@ -222,6 +223,7 @@ onUnmounted(() => {
 watch(
   () => s.sourceMode,
   () => (s.validation = ""),
+  { flush: "sync" },
 );
 watch(
   () => props.models.models.value,
@@ -239,7 +241,7 @@ function addFiles(files: File[]) {
   if (locked.value) return;
   const errs: string[] = [];
   for (const f of files) {
-    const ext = f.name.split(".").at(-1)?.toLowerCase() || "";
+    const ext = fileExtension(f.name);
     if (!EXTS.has(ext))
       errs.push(t("create.unsupportedFormat", { name: f.name }));
     else if (f.size > s.maxBytes)
@@ -312,6 +314,9 @@ async function preview() {
   if (s.sourceMode === "mounted" && s.strategy === "directory" && !s.save)
     return void (s.error = t("create.errNoSaveDir"));
   if (!s.model_id) return void (s.error = t("create.errNoModel"));
+  if (!selModel.value?.available)
+    return void (s.error = t("create.errUnavailableModel"));
+  if (!s.target.trim()) return void (s.error = t("create.errEmptyTarget"));
 
   const save = showSave.value && s.save ? { ...s.save } : null;
   const data: RequestData = {
@@ -392,8 +397,7 @@ async function preview() {
       !hasOverwrite &&
       result.eligible_count > 0
     ) {
-      s.stage = "confirming";
-      await submit();
+      await submit(true);
       return;
     }
     s.stage = "confirming";
@@ -417,9 +421,9 @@ function cancelUpload() {
   activeXhr?.abort();
 }
 
-async function submit() {
+async function submit(direct = false) {
   if (
-    s.stage !== "confirming" ||
+    (!direct && s.stage !== "confirming") ||
     !snap?.preview.eligible_count ||
     (overwrite.value && !s.acknowledged)
   )
@@ -1053,7 +1057,7 @@ defineExpose({ chooseFile, addDroppedFiles });
           :disabled="
             !s.preview?.eligible_count || (overwrite && !s.acknowledged)
           "
-          @click="submit"
+          @click="submit()"
         >
           {{ t("create.confirmSubmit") }}
         </button>

@@ -8,7 +8,7 @@ use krilla::page::PageSettings;
 use krilla::paint::Fill;
 use krilla::surface::Surface;
 use lopdf::{Dictionary, Object, ObjectId, Stream};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -327,7 +327,8 @@ impl Document for PdfDoc {
                     insert_after.insert(orig, kid);
                 }
                 let root = doc.catalog()?.get(b"Pages")?.as_reference()?;
-                splice_pages(&mut doc, root, &insert_after)?;
+                let mut visited = HashSet::new();
+                splice_pages(&mut doc, root, &insert_after, &mut visited)?;
             } else {
                 for (idx, (&pi, &kid)) in rendered.iter().zip(&kpages).enumerate() {
                     let orig = orig_pages[pi];
@@ -423,26 +424,30 @@ fn inherited<'a>(
     mut dict: &'a Dictionary,
     key: &[u8],
 ) -> Option<&'a Object> {
-    loop {
+    let mut visited = HashSet::new();
+    for _ in 0..256 {
         if let Ok(v) = dict.get(key) {
             return Some(v);
         }
-        dict = doc
-            .get_dictionary(dict.get(b"Parent").and_then(Object::as_reference).ok()?)
-            .ok()?;
+        let parent_id = dict.get(b"Parent").and_then(Object::as_reference).ok()?;
+        if !visited.insert(parent_id) {
+            return None;
+        }
+        dict = doc.get_dictionary(parent_id).ok()?;
     }
+    None
 }
 
 fn splice_pages(
     doc: &mut lopdf::Document,
     node_id: ObjectId,
     after: &HashMap<ObjectId, ObjectId>,
+    visited: &mut HashSet<ObjectId>,
 ) -> Result<usize> {
-    let kids = doc
-        .get_dictionary(node_id)?
-        .get(b"Kids")?
-        .as_array()?
-        .clone();
+    ensure!(visited.insert(node_id), "PDF page tree contains a cycle");
+    ensure!(visited.len() <= 256, "PDF page tree exceeds maximum depth");
+    let kids_obj = doc.get_dictionary(node_id)?.get(b"Kids")?;
+    let kids = doc.dereference(kids_obj)?.1.as_array()?.clone();
     let (mut new_kids, mut count) = (Vec::with_capacity(kids.len()), 0usize);
     for kid in kids {
         let id = kid.as_reference()?;
@@ -454,7 +459,7 @@ fn splice_pages(
             == Some(b"Pages");
         new_kids.push(kid);
         if is_pages {
-            count += splice_pages(doc, id, after)?;
+            count += splice_pages(doc, id, after, visited)?;
         } else {
             count += 1;
             if let Some(&new_id) = after.get(&id) {

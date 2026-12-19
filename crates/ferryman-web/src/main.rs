@@ -44,6 +44,9 @@ use store::{
 };
 
 const MAX_DIRECTORY_FILES: usize = 1000;
+const MAX_DIRECTORY_DEPTH: usize = 64;
+const MAX_DIRECTORY_VISITS: usize = 20_000;
+const MAX_MULTIPART_FIELDS: usize = 32;
 const MAX_ACTIVE_JOBS: usize = 8;
 const MAX_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_TEXT_FIELD_BYTES: usize = 8 * 1024;
@@ -54,13 +57,15 @@ const DEFAULT_JOB_RETENTION_SECONDS: u64 = 7 * 24 * 3600;
 const JOB_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 const JOB_SWEEP_BATCH: usize = 500;
 
+type SubmissionGateMap = HashMap<(String, Uuid), Arc<Mutex<()>>>;
+
 #[derive(Clone)]
 pub(crate) struct AppState {
     #[cfg(feature = "lazycat")]
     delegate_tickets: Arc<Mutex<HashMap<String, (HeaderValue, std::time::Instant)>>>,
     store: JobStore,
-    running: Arc<Mutex<HashMap<Uuid, CancellationToken>>>,
-    submission_gate: Arc<Mutex<()>>,
+    running: Arc<Mutex<HashMap<Uuid, (u64, CancellationToken)>>>,
+    submission_gates: Arc<Mutex<SubmissionGateMap>>,
     notify: Arc<Notify>,
     events: JobEventHub,
     request_limits: Arc<RequestLimits>,
@@ -395,7 +400,7 @@ async fn serve() -> Result<()> {
         delegate_tickets: Arc::default(),
         store,
         running: Arc::default(),
-        submission_gate: Arc::default(),
+        submission_gates: Arc::default(),
         notify: Arc::new(Notify::new()),
         events: JobEventHub::default(),
         request_limits: Arc::default(),
@@ -515,7 +520,7 @@ mod tests {
             delegate_tickets: Arc::default(),
             store: JobStore::open(base.join("jobs.sqlite3")).await.unwrap(),
             running: Arc::default(),
-            submission_gate: Arc::default(),
+            submission_gates: Arc::default(),
             notify: Arc::new(Notify::new()),
             events: JobEventHub::default(),
             request_limits: Arc::default(),
@@ -625,6 +630,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pq.total, 2);
+        let mut e3 = test_entry(tmp.path().join("j-uni"), "alice", JobStatus::Completed, 30);
+        e3.record.filename = "Über.txt".into();
+        let id3 = e3.record.id;
+        st.store.insert_batch(vec![e3], 10, None).await.unwrap();
+        let puni = st
+            .store
+            .list_page("alice".into(), None, Some("über".into()), None, 10)
+            .await
+            .unwrap();
+        assert_eq!((puni.total, puni.jobs[0].id), (1, id3));
+        assert!(st.store.delete_terminal("alice".into(), id3).await.unwrap());
         let pnone = st
             .store
             .list_page("alice".into(), None, Some("missing".into()), None, 10)
@@ -633,7 +649,7 @@ mod tests {
         assert_eq!((pnone.total, pnone.counts.all), (0, 0));
         let cl = st
             .store
-            .claim_next(Default::default())
+            .claim_next(Default::default(), Default::default())
             .await
             .unwrap()
             .unwrap();

@@ -97,6 +97,7 @@ impl Document for EpubDoc {
                 per_file[f].insert(b, tr.as_str());
             }
         }
+        let mut overrides = HashMap::with_capacity(self.files.len());
         for (fi, file) in self.files.iter().enumerate() {
             let src = String::from_utf8_lossy(&self.zip.entries[file.entry_idx].data).into_owned();
             let mut edits = Vec::new();
@@ -112,7 +113,7 @@ impl Document for EpubDoc {
                 if mode == OutputMode::Bilingual {
                     if let Some(p) = b.end {
                         let wt = match b.tag.as_str() {
-                            "li" | "dt" | "dd" => b.tag.as_str(),
+                            "li" | "dt" | "dd" | "span" => b.tag.as_str(),
                             _ => "p",
                         };
                         edits.push((
@@ -138,13 +139,139 @@ impl Document for EpubDoc {
                     }
                 }
             }
-            self.zip.entries[file.entry_idx].data = apply_edits(&src, edits).into_bytes();
+            overrides.insert(file.entry_idx, apply_edits(&src, edits).into_bytes());
         }
-        self.zip.write(out, true)
+        self.zip.write_with_overrides(out, true, &overrides)
     }
 }
 
+fn is_html_void_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return None;
+    }
+    haystack.windows(needle_lower.len()).position(|w| {
+        w.iter()
+            .zip(needle_lower)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    })
+}
+
+/// Replaces XHTML self-closing non-void tags (`<title/>`, `<p/>`, `<code/>`, etc.) with `<!---->`
+/// so the HTML5 parser does not enter rawtext/RCDATA mode or leave unclosed tags on the stack,
+/// while returning a monotonic `(sanitized_pos, orig_pos)` map to recover exact source byte offsets.
+fn neutralize_xhtml_self_closing(html: &str) -> (String, Vec<(usize, usize)>) {
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len());
+    let mut map = vec![(0usize, 0usize)];
+    let (mut i, mut last_copy) = (0usize, 0usize);
+
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            i = match find_ascii_ci(&bytes[i + 4..], b"-->") {
+                Some(rel) => i + 4 + rel + 3,
+                None => bytes.len(),
+            };
+            continue;
+        }
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            i = match find_ascii_ci(&bytes[i + 9..], b"]]>") {
+                Some(rel) => i + 9 + rel + 3,
+                None => bytes.len(),
+            };
+            continue;
+        }
+        if bytes[i..].starts_with(b"<?") {
+            i = match find_ascii_ci(&bytes[i + 2..], b"?>") {
+                Some(rel) => i + 2 + rel + 2,
+                None => bytes.len(),
+            };
+            continue;
+        }
+        let name_start = i + 1;
+        if name_start >= bytes.len() || !bytes[name_start].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let mut name_end = name_start;
+        while name_end < bytes.len()
+            && (bytes[name_end].is_ascii_alphanumeric()
+                || matches!(bytes[name_end], b'-' | b':' | b'_'))
+        {
+            name_end += 1;
+        }
+        let tag_lower = html[name_start..name_end].to_ascii_lowercase();
+        let (mut j, mut quote) = (name_end, None::<u8>);
+        while j < bytes.len() {
+            match (quote, bytes[j]) {
+                (Some(q), b) if b == q => quote = None,
+                (None, b'"' | b'\'') => quote = Some(bytes[j]),
+                (None, b'>') => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        if j >= bytes.len() {
+            break;
+        }
+        let tag_end = j + 1;
+        let mut prev = j;
+        while prev > name_end && bytes[prev - 1].is_ascii_whitespace() {
+            prev -= 1;
+        }
+        let self_closing = prev > name_end && bytes[prev - 1] == b'/';
+        if self_closing && !is_html_void_tag(&tag_lower) {
+            out.push_str(&html[last_copy..i]);
+            out.push_str("<!---->");
+            map.push((out.len(), tag_end));
+            last_copy = tag_end;
+            i = tag_end;
+        } else if !self_closing && matches!(tag_lower.as_str(), "script" | "style") {
+            let close = format!("</{tag_lower}>");
+            i = match find_ascii_ci(&bytes[tag_end..], close.as_bytes()) {
+                Some(rel) => tag_end + rel + close.len(),
+                None => bytes.len(),
+            };
+        } else {
+            i = tag_end;
+        }
+    }
+    out.push_str(&html[last_copy..]);
+    (out, map)
+}
+
+fn map_offset(map: &[(usize, usize)], pos: usize) -> usize {
+    let idx = map.partition_point(|&(s, _)| s <= pos).saturating_sub(1);
+    let (s_base, o_base) = map[idx];
+    o_base + (pos - s_base)
+}
+
 fn extract_html(html: &str) -> Result<(Option<usize>, Vec<Block>)> {
+    let (sanitized, offsets) = neutralize_xhtml_self_closing(html);
+    let offsets = Rc::new(offsets);
     #[derive(Default)]
     struct St {
         head_end: Option<usize>,
@@ -154,6 +281,7 @@ fn extract_html(html: &str) -> Result<(Option<usize>, Vec<Block>)> {
     }
     let st = Rc::new(RefCell::new(St::default()));
     let (s1, s2, s3, s4, s5) = (st.clone(), st.clone(), st.clone(), st.clone(), st.clone());
+    let (o2, o4, o5) = (offsets.clone(), offsets.clone(), offsets);
     let handlers = vec![
         element!(SUPPRESS_SEL, move |el| {
             if el.can_have_content() {
@@ -180,7 +308,21 @@ fn extract_html(html: &str) -> Result<(Option<usize>, Vec<Block>)> {
                 return Ok(());
             }
             if let Some(top) = s.stack.last_mut() {
+                let parent_id = top.0;
                 top.1 = true;
+                if !s.blocks[parent_id].text.trim().is_empty()
+                    && let Some(last_end) = s.blocks[parent_id].ranges.last().map(|r| r.end)
+                {
+                    let text = std::mem::take(&mut s.blocks[parent_id].text);
+                    let ranges = std::mem::take(&mut s.blocks[parent_id].ranges);
+                    s.blocks.push(Block {
+                        text,
+                        tag: "span".into(),
+                        leaf: true,
+                        end: Some(last_end),
+                        ranges,
+                    });
+                }
             }
             let id = s.blocks.len();
             s.blocks.push(Block {
@@ -192,14 +334,20 @@ fn extract_html(html: &str) -> Result<(Option<usize>, Vec<Block>)> {
             });
             s.stack.push((id, false));
             let sb = s2.clone();
+            let ob = o2.clone();
             let _ = el.on_end_tag(end_tag!(move |end| {
                 let mut s = sb.borrow_mut();
                 if let Some((id, nested)) = s.stack.pop()
-                    && !nested
                     && !s.blocks[id].text.trim().is_empty()
                 {
-                    s.blocks[id].leaf = true;
-                    s.blocks[id].end = Some(end.source_location().bytes().end);
+                    if !nested {
+                        s.blocks[id].leaf = true;
+                        s.blocks[id].end = Some(map_offset(&ob, end.source_location().bytes().end));
+                    } else if let Some(last_end) = s.blocks[id].ranges.last().map(|r| r.end) {
+                        s.blocks[id].tag = "span".into();
+                        s.blocks[id].leaf = true;
+                        s.blocks[id].end = Some(last_end);
+                    }
                 }
                 Ok(())
             }));
@@ -216,8 +364,9 @@ fn extract_html(html: &str) -> Result<(Option<usize>, Vec<Block>)> {
         }),
         element!("head", move |el| {
             let s = s4.clone();
+            let o = o4.clone();
             let _ = el.on_end_tag(end_tag!(move |end| {
-                s.borrow_mut().head_end = Some(end.source_location().bytes().start);
+                s.borrow_mut().head_end = Some(map_offset(&o, end.source_location().bytes().start));
                 Ok(())
             }));
             Ok(())
@@ -229,7 +378,8 @@ fn extract_html(html: &str) -> Result<(Option<usize>, Vec<Block>)> {
             }
             if let Some(&(id, _)) = s.stack.last() {
                 s.blocks[id].text.push_str(tc.as_str());
-                let r = tc.source_location().bytes();
+                let raw_r = tc.source_location().bytes();
+                let r = map_offset(&o5, raw_r.start)..map_offset(&o5, raw_r.end);
                 if !r.is_empty() {
                     let rs = &mut s.blocks[id].ranges;
                     if let Some(last) = rs.last_mut().filter(|l| l.end == r.start) {
@@ -246,7 +396,7 @@ fn extract_html(html: &str) -> Result<(Option<usize>, Vec<Block>)> {
         .into_iter()
         .fold(Settings::new(), Settings::append_element_content_handler);
     let mut rw = HtmlRewriter::new(cfg, |_: &[u8]| {});
-    rw.write(html.as_bytes())?;
+    rw.write(sanitized.as_bytes())?;
     rw.end()?;
     let mut state = Rc::try_unwrap(st).ok().unwrap().into_inner();
     for b in &mut state.blocks {
@@ -375,16 +525,36 @@ mod tests {
             }
         }
 
-        // Self-closing <svg/> must not permanently suppress subsequent paragraphs.
-        let (_, blocks) = extract_html(
-            r#"<html><body><svg width="10" height="10"/><p>After svg</p></body></html>"#,
+        // Self-closing XHTML tags (<title/>, <code/>, <p/>, <svg/>) and mixed-content <li>.
+        let (head_end, blocks) = extract_html(
+            r#"<html><head><title/></head><body><svg width="10" height="10"/><code/><p/><p>After self-closing</p><li>Chapter 1<ol><li>Section 1.1</li></ol></li></body></html>"#,
         )
         .unwrap();
+        assert!(head_end.is_some());
         let leaves: Vec<&str> = blocks
             .iter()
             .filter(|b| b.leaf)
             .map(|b| b.text.as_str())
             .collect();
-        assert_eq!(leaves, vec!["After svg"]);
+        assert_eq!(
+            leaves,
+            vec!["After self-closing", "Chapter 1", "Section 1.1"]
+        );
+
+        // Calling write() twice on the same EpubDoc must not corrupt stored byte offsets.
+        let mut reuse = EpubDoc::open(&src).unwrap();
+        let out1 = dir.path().join("reuse-bi.epub");
+        let out2 = dir.path().join("reuse-rep.epub");
+        reuse
+            .write(&[(0, "你好世界".into())], &out1, OutputMode::Bilingual)
+            .unwrap();
+        reuse
+            .write(&[(0, "你好世界".into())], &out2, OutputMode::Replace)
+            .unwrap();
+        let html2 = ZipDoc::load(&out2)
+            .unwrap()
+            .read_text("OEBPS/ch1.xhtml")
+            .unwrap();
+        assert!(html2.contains("你好") && !html2.contains("Hello") && !html2.contains(".hy-zh"));
     }
 }

@@ -1,13 +1,14 @@
 //! Job upload, mounted selection preview/create, pagination, cancel, retry, download, and delete.
 
 use super::storage::{SaveStrategy, StorageKind, file_sha256, path_for_api, resolve_storage_path};
-use super::store::{CancelOutcome, JobCursor, RetryJobOutcome};
+use super::store::{CancelOutcome, InsertBatchError, JobCursor, RetryJobOutcome};
 use super::{
     AppError, AppResult, AppState, DEFAULT_JOB_PAGE_SIZE, JobEntry, JobRecord, JobStatus,
-    MAX_DIRECTORY_FILES, MAX_JOB_PAGE_SIZE, MAX_TEXT_FIELD_BYTES, MAX_UPLOAD_BYTES,
-    MAX_USER_NONTERMINAL_JOBS, UserIdentity, now_epoch_seconds,
+    MAX_DIRECTORY_DEPTH, MAX_DIRECTORY_FILES, MAX_DIRECTORY_VISITS, MAX_JOB_PAGE_SIZE,
+    MAX_MULTIPART_FIELDS, MAX_TEXT_FIELD_BYTES, MAX_UPLOAD_BYTES, MAX_USER_NONTERMINAL_JOBS,
+    UserIdentity, now_epoch_seconds,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Multipart, Path, Query, State};
@@ -19,8 +20,11 @@ use ferryman::model_api::{ModelTarget, TranslationSettings};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path as FsPath, PathBuf};
-use tokio::io::AsyncWriteExt;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Mutex;
 use tokio_util::io::ReaderStream;
+use tracing::warn;
 use uuid::Uuid;
 
 #[derive(Deserialize, Serialize)]
@@ -190,12 +194,60 @@ fn json_created(body: String) -> Response {
     )
         .into_response()
 }
+fn map_insert_err(e: InsertBatchError) -> AppError {
+    match e {
+        InsertBatchError::AtLimit => AppError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many queued or active jobs",
+        ),
+        InsertBatchError::Other(err) => err.into(),
+    }
+}
+
+async fn copy_regular_file_checked(src: &FsPath, dst: &FsPath) -> Result<()> {
+    let sm = tokio::fs::symlink_metadata(src)
+        .await
+        .with_context(|| format!("stat {}", src.display()))?;
+    ensure!(
+        sm.is_file() && !sm.file_type().is_symlink(),
+        "source path is not a regular file"
+    );
+    ensure!(
+        sm.len() <= MAX_UPLOAD_BYTES,
+        "source file exceeds {MAX_UPLOAD_BYTES} bytes"
+    );
+    let src_file = tokio::fs::File::open(src)
+        .await
+        .with_context(|| format!("open {}", src.display()))?;
+    let fm = src_file.metadata().await?;
+    ensure!(fm.is_file(), "source path is not a regular file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            fm.dev() == sm.dev() && fm.ino() == sm.ino(),
+            "source file changed concurrently"
+        );
+    }
+    let mut dst_file = tokio::fs::File::create(dst)
+        .await
+        .with_context(|| format!("create {}", dst.display()))?;
+    let mut limited = src_file.take(MAX_UPLOAD_BYTES + 1);
+    let copied = tokio::io::copy(&mut limited, &mut dst_file).await?;
+    ensure!(
+        copied <= MAX_UPLOAD_BYTES,
+        "source file exceeds {MAX_UPLOAD_BYTES} bytes"
+    );
+    dst_file.flush().await?;
+    Ok(())
+}
+
 async fn opt_model(
     s: &AppState,
     owner: &str,
     mid: Option<&str>,
 ) -> std::result::Result<Option<ModelTarget>, AppError> {
-    match mid {
+    match mid.map(str::trim).filter(|m| !m.is_empty()) {
         Some(m) => Ok(Some(
             super::models::selected(s, owner, m)
                 .await
@@ -203,6 +255,20 @@ async fn opt_model(
         )),
         None => Ok(None),
     }
+}
+
+async fn require_model(
+    s: &AppState,
+    owner: &str,
+    mid: Option<&str>,
+) -> std::result::Result<ModelTarget, AppError> {
+    let mid = mid
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| AppError::bad("请选择模型"))?;
+    super::models::selected(s, owner, mid)
+        .await
+        .map_err(AppError::bad)
 }
 
 pub(super) async fn list_jobs(
@@ -276,11 +342,16 @@ pub(super) async fn create_job(
         StorageKind::Documents,
         TranslationSettings::default(),
     );
+    let mut fields = 0usize;
     while let Some(mut f) = mp
         .next_field()
         .await
         .map_err(|e| AppError::bad(format!("malformed multipart body: {e}")))?
     {
+        fields += 1;
+        if fields > MAX_MULTIPART_FIELDS {
+            return Err(AppError::bad("too many multipart fields"));
+        }
         match f.name().unwrap_or_default() {
             "file" if filename.is_none() => {
                 let orig = f.file_name().unwrap_or("document").to_string();
@@ -301,6 +372,7 @@ pub(super) async fn create_job(
                     }
                     out.write_all(&c).await.map_err(AppError::internal)?;
                 }
+                out.flush().await.map_err(AppError::internal)?;
                 filename = Some(orig);
             }
             name => {
@@ -359,7 +431,7 @@ pub(super) async fn create_job(
 
     let filename = filename.ok_or_else(|| AppError::bad("file field is required"))?;
     let settings = settings.validate_for_web().map_err(AppError::bad)?;
-    let model = opt_model(&s, &id.owner, model_id.as_deref()).await?;
+    let model = Some(require_model(&s, &id.owner, model_id.as_deref()).await?);
     let mut entry = JobEntry::new(
         jid,
         id.owner.clone(),
@@ -406,7 +478,8 @@ pub(super) async fn create_job(
         .map_err(AppError::internal)?;
     s.store
         .insert_batch(vec![entry.clone()], MAX_USER_NONTERMINAL_JOBS, None)
-        .await?;
+        .await
+        .map_err(map_insert_err)?;
     guard.commit();
     s.events.emit_updated(&entry.owner, &entry.record);
     s.notify.notify_one();
@@ -437,21 +510,41 @@ async fn directory_jobs(
     preview: bool,
 ) -> AppResult {
     let payload = serde_json::to_string(&req).map_err(AppError::bad)?;
-    let _sub_lock = if let Some(rid) = req.request_id.filter(|_| !preview) {
-        let g = s.submission_gate.lock().await;
-        if let Some(resp) = s
-            .store
-            .submission(id.owner.clone(), rid, payload.clone())
-            .await
-            .map_err(AppError::conflict)?
-        {
-            return Ok(json_created(resp));
+    let sub_gate: Option<Arc<Mutex<()>>> = if let Some(rid) = req.request_id.filter(|_| !preview) {
+        let mut gates = s.submission_gates.lock().await;
+        if gates.len() > 512 {
+            gates.retain(|_, g| Arc::strong_count(g) > 1);
         }
-        Some(g)
+        Some(
+            gates
+                .entry((id.owner.clone(), rid))
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone(),
+        )
     } else {
         None
     };
-    let model = opt_model(&s, &id.owner, req.model_id.as_deref()).await?;
+    let _sub_lock = match &sub_gate {
+        Some(gate) => {
+            let g = gate.lock().await;
+            if let Some(rid) = req.request_id
+                && let Some(resp) = s
+                    .store
+                    .submission(id.owner.clone(), rid, payload.clone())
+                    .await
+                    .map_err(AppError::conflict)?
+            {
+                return Ok(json_created(resp));
+            }
+            Some(g)
+        }
+        None => None,
+    };
+    let model = if preview {
+        opt_model(&s, &id.owner, req.model_id.as_deref()).await?
+    } else {
+        Some(require_model(&s, &id.owner, req.model_id.as_deref()).await?)
+    };
     let settings = req.settings.validate_for_web().map_err(AppError::bad)?;
     let target = req.target.trim();
     if target.is_empty() || target.len() > 64 {
@@ -500,11 +593,18 @@ async fn directory_jobs(
 
     let inputs = tokio::task::spawn_blocking(move || -> Result<Vec<(StorageKind, PathBuf)>> {
         let mut set = BTreeSet::new();
+        let mut visited = 0usize;
         for (st, p) in &selected {
             for e in walkdir::WalkDir::new(p)
+                .max_depth(MAX_DIRECTORY_DEPTH)
                 .follow_links(false)
                 .follow_root_links(false)
             {
+                visited += 1;
+                ensure!(
+                    visited <= MAX_DIRECTORY_VISITS,
+                    "selection traverses too many entries"
+                );
                 let e = e?;
                 if e.file_type().is_file() {
                     set.insert((*st, e.into_path()));
@@ -638,9 +738,9 @@ async fn directory_jobs(
             settings,
             now,
         );
-        tokio::fs::copy(&src, &e.input)
+        copy_regular_file_checked(&src, &e.input)
             .await
-            .map_err(AppError::internal)?;
+            .map_err(AppError::bad)?;
         (e.save_to, e.save_root, e.overwrite) = (Some(sto), Some(sroot), overwrite);
         (
             e.record.source_path,
@@ -663,7 +763,8 @@ async fn directory_jobs(
         .map(|rid| (id.owner.clone(), rid, payload, body.clone()));
     s.store
         .insert_batch(jobs.clone(), MAX_USER_NONTERMINAL_JOBS, receipt)
-        .await?;
+        .await
+        .map_err(map_insert_err)?;
     guard.commit();
     for e in &jobs {
         s.events.emit_updated(&e.owner, &e.record);
@@ -696,7 +797,7 @@ pub(super) async fn cancel_job(
             "结果正在保存，已无法取消，请等待保存完成",
         )),
         CancelOutcome::Done(job) => {
-            if let Some(tok) = s.running.lock().await.get(&jid) {
+            if let Some((_, tok)) = s.running.lock().await.get(&jid) {
                 tok.cancel();
             }
             s.events.emit_updated(&id.owner, &job);
@@ -762,7 +863,12 @@ async fn compute_retry_base_hash(e: &JobEntry) -> Result<Option<String>> {
             );
             Ok(Some(cur))
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if e.overwrite {
+                bail!("overwrite target no longer exists");
+            }
+            Ok(None)
+        }
         Err(err) => Err(err.into()),
     }
 }
@@ -822,32 +928,14 @@ pub(super) async fn delete_job(
     if !e.record.status.is_terminal() {
         return Err(AppError::conflict("cancel the job before deleting it"));
     }
-    let trash = s.config.data_dir.join("trash").join(jid.to_string());
-    tokio::fs::create_dir_all(trash.parent().unwrap())
-        .await
-        .map_err(AppError::internal)?;
-    let moved = match tokio::fs::rename(&e.dir, &trash).await {
-        Ok(()) => true,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-        Err(err) => return Err(AppError::internal(err)),
-    };
-    match s.store.delete_terminal(id.owner.clone(), jid).await {
-        Ok(true) => {
-            if moved {
-                let _ = tokio::fs::remove_dir_all(&trash).await;
-            }
-            s.events.emit_deleted(&id.owner, jid);
-            Ok(StatusCode::NO_CONTENT.into_response())
-        }
-        res => {
-            if moved {
-                let _ = tokio::fs::rename(&trash, &e.dir).await;
-            }
-            match res {
-                Ok(false) => Err(AppError::conflict("job is no longer deletable")),
-                Err(err) => Err(err.into()),
-                Ok(true) => unreachable!(),
-            }
-        }
+    if !s.store.delete_terminal(id.owner.clone(), jid).await? {
+        return Err(AppError::conflict("job is no longer deletable"));
     }
+    if let Err(err) = tokio::fs::remove_dir_all(&e.dir).await
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!(id = %jid, %err, "remove deleted job dir");
+    }
+    s.events.emit_deleted(&id.owner, jid);
+    Ok(StatusCode::NO_CONTENT.into_response())
 }

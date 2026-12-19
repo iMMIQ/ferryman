@@ -55,8 +55,14 @@ impl Cache {
     }
 
     fn path_of(&self, key: &str) -> PathBuf {
-        let (prefix, rest) = key.split_at(2.min(key.len()));
-        self.root.join(prefix).join(rest)
+        if key.len() >= 4 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let (prefix, rest) = key.split_at(2);
+            self.root.join(prefix).join(rest)
+        } else {
+            let hashed = hex::encode(Sha256::digest(key.as_bytes()));
+            let (prefix, rest) = hashed.split_at(2);
+            self.root.join(prefix).join(rest)
+        }
     }
 }
 
@@ -75,5 +81,11 @@ mod tests {
         assert!(cache.get(&k1).await.is_none());
         cache.put(&k1, "你好").await;
         assert_eq!(cache.get(&k1).await.as_deref(), Some("你好"));
+
+        // Non-ASCII and path-traversal keys must never panic or escape root.
+        cache.put("你好", "value").await;
+        assert_eq!(cache.get("你好").await.as_deref(), Some("value"));
+        let p = cache.path_of("ab/etc/passwd");
+        assert!(p.starts_with(dir.path()));
     }
 }

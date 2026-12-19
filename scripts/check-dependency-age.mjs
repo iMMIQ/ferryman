@@ -17,10 +17,11 @@ export function checkPublishedAt(label, publishedAt, cutoff) {
 }
 
 export function registryPath(name) {
-  if (name.length === 1) return `1/${name}`;
-  if (name.length === 2) return `2/${name}`;
-  if (name.length === 3) return `3/${name[0]}/${name}`;
-  return `${name.slice(0, 2)}/${name.slice(2, 4)}/${name}`;
+  const lower = name.toLowerCase();
+  if (lower.length === 1) return `1/${lower}`;
+  if (lower.length === 2) return `2/${lower}`;
+  if (lower.length === 3) return `3/${lower[0]}/${lower}`;
+  return `${lower.slice(0, 2)}/${lower.slice(2, 4)}/${lower}`;
 }
 
 const CARGO_INDEX_BASE = (
@@ -40,22 +41,31 @@ const FETCH_MAX_ATTEMPTS = 3;
 async function fetchText(url) {
   let lastError;
   for (let attempt = 1; attempt <= FETCH_MAX_ATTEMPTS; attempt++) {
+    let response;
     try {
-      const response = await fetch(url, {
+      response = await fetch(url, {
         headers: { "user-agent": "ferryman-dependency-audit" },
         redirect: "follow",
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
-      if (!response.ok) {
-        const retryable = response.status === 429 || response.status >= 500;
-        const err = new Error(`${url}: HTTP ${response.status}`);
-        if (!retryable) throw err;
-        lastError = err;
-      } else {
-        return await response.text();
-      }
     } catch (error) {
       lastError = error;
+      if (attempt < FETCH_MAX_ATTEMPTS) {
+        await Bun.sleep(500 * attempt);
+      }
+      continue;
+    }
+    if (!response.ok) {
+      const retryable = response.status === 429 || response.status >= 500;
+      const err = new Error(`${url}: HTTP ${response.status}`);
+      if (!retryable) throw err;
+      lastError = err;
+    } else {
+      try {
+        return await response.text();
+      } catch (error) {
+        lastError = error;
+      }
     }
     if (attempt < FETCH_MAX_ATTEMPTS) {
       await Bun.sleep(500 * attempt);

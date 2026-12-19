@@ -20,10 +20,11 @@ test("the seven-day cutoff includes the boundary and rejects recent or missing d
 });
 
 test("crate registry paths cover all supported name lengths", () => {
-  expect(["a", "ab", "abc", "tokio"].map(registryPath)).toEqual([
+  expect(["a", "ab", "abc", "tokio", "MyCrate"].map(registryPath)).toEqual([
     "1/a",
     "2/ab",
     "3/a/abc",
     "to/ki/tokio",
+    "my/cr/mycrate",
   ]);
 });

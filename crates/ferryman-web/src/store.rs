@@ -92,6 +92,18 @@ pub(crate) struct JobPage {
     pub(crate) total: usize,
     pub(crate) counts: JobPhaseCounts,
 }
+#[derive(Debug)]
+pub(crate) enum InsertBatchError {
+    AtLimit,
+    Other(anyhow::Error),
+}
+
+impl From<anyhow::Error> for InsertBatchError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Other(e)
+    }
+}
+
 pub(crate) enum RetryJobOutcome {
     Retried(Box<JobEntry>),
     NotFound,
@@ -276,19 +288,33 @@ impl JobStore {
         entries: Vec<JobEntry>,
         limit: usize,
         receipt: Option<(String, Uuid, String, String)>,
-    ) -> Result<()> {
-        self.tx(move |tx| {
-            if let Some(first) = entries.first() {
-                let n = count_active_conn(tx, &first.owner)?;
-                ensure!(n.saturating_add(entries.len()) <= limit, "too many queued or active jobs");
-            }
-            for e in entries { upsert_job(tx, &e)?; }
-            if let Some((owner, id, payload, resp)) = receipt {
-                let ts = now_epoch_seconds() as i64;
-                tx.execute("INSERT INTO submissions(owner,id,payload,response,created_at) VALUES (?1,?2,?3,?4,?5)", params![owner, id.to_string(), payload, resp, ts])?;
-            }
+    ) -> std::result::Result<(), InsertBatchError> {
+        let ok = self
+            .tx(move |tx| {
+                if let Some(first) = entries.first() {
+                    let n = count_active_conn(tx, &first.owner)?;
+                    if n.saturating_add(entries.len()) > limit {
+                        return Ok(false);
+                    }
+                }
+                for e in entries {
+                    upsert_job(tx, &e)?;
+                }
+                if let Some((owner, id, payload, resp)) = receipt {
+                    let ts = now_epoch_seconds() as i64;
+                    tx.execute(
+                        "INSERT INTO submissions(owner,id,payload,response,created_at) VALUES (?1,?2,?3,?4,?5)",
+                        params![owner, id.to_string(), payload, resp, ts],
+                    )?;
+                }
+                Ok(true)
+            })
+            .await?;
+        if ok {
             Ok(())
-        }).await
+        } else {
+            Err(InsertBatchError::AtLimit)
+        }
     }
 
     pub(crate) async fn mutate(
@@ -329,14 +355,29 @@ impl JobStore {
         .await
     }
 
-    pub(crate) async fn claim_next(&self, busy: HashSet<PathBuf>) -> Result<Option<JobEntry>> {
+    pub(crate) async fn claim_next(
+        &self,
+        busy: HashSet<PathBuf>,
+        busy_ids: HashSet<Uuid>,
+    ) -> Result<Option<JobEntry>> {
         self.tx(move |tx| {
             let mut st = tx.prepare(
-                "SELECT data FROM jobs WHERE status='queued' ORDER BY created_at ASC,id ASC",
+                "SELECT id, data FROM jobs WHERE status='queued' ORDER BY created_at ASC,id ASC",
             )?;
             let mut rows = st.query([])?;
             while let Some(r) = rows.next()? {
-                let mut e: JobEntry = serde_json::from_str(&r.get::<_, String>(0)?)?;
+                let raw_id: String = r.get(0)?;
+                let raw_data: String = r.get(1)?;
+                let mut e: JobEntry = match serde_json::from_str(&raw_data) {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        error!(id = %raw_id, %err, "skipping malformed queued job row");
+                        continue;
+                    }
+                };
+                if busy_ids.contains(&e.record.id) {
+                    continue;
+                }
                 if !e.save_to.as_ref().is_some_and(|p| busy.contains(p)) {
                     drop(rows);
                     drop(st);
@@ -425,6 +466,11 @@ impl JobStore {
         limit: usize,
     ) -> Result<JobPage> {
         self.call(move |c| {
+            if let Some(ref q) = query
+                && !q.is_ascii()
+            {
+                return list_page_unicode(c, &owner, phase, q, cursor.as_ref(), limit);
+            }
             let like = query.as_deref().map(escape_like_pattern);
             let q_sql = if like.is_some() {
                 " AND lower(json_extract(data,'$.record.filename')) LIKE ?2 ESCAPE '\\'"
@@ -509,6 +555,21 @@ impl JobStore {
         .await
     }
 
+    pub(crate) async fn delete_expired_terminal(
+        &self,
+        owner: String,
+        id: Uuid,
+        cutoff: u64,
+    ) -> Result<bool> {
+        self.call(move |c| {
+            let sql = format!(
+                "DELETE FROM jobs WHERE id=?1 AND owner=?2 AND status IN {TERMINAL_SQL} AND updated_at<?3"
+            );
+            Ok(c.execute(&sql, params![id.to_string(), owner, cutoff as i64])? == 1)
+        })
+        .await
+    }
+
     pub(crate) async fn expired_terminal(
         &self,
         cutoff: u64,
@@ -530,6 +591,92 @@ impl JobStore {
         })
         .await
     }
+}
+
+fn job_matches_phase(r: &JobRecord, phase: Option<JobPhase>) -> bool {
+    match phase {
+        None => true,
+        Some(JobPhase::Queued) => r.status == JobStatus::Queued,
+        Some(JobPhase::InProgress) => matches!(
+            r.status,
+            JobStatus::StartingModel | JobStatus::Translating | JobStatus::Writing
+        ),
+        Some(JobPhase::Completed) => r.status == JobStatus::Completed && r.failed_segments == 0,
+        Some(JobPhase::Partial) => r.status == JobStatus::Completed && r.failed_segments > 0,
+        Some(JobPhase::Cancelled) => r.status == JobStatus::Cancelled,
+        Some(JobPhase::Failed) => r.status == JobStatus::Failed,
+    }
+}
+
+fn list_page_unicode(
+    c: &Connection,
+    owner: &str,
+    phase: Option<JobPhase>,
+    query: &str,
+    cursor: Option<&JobCursor>,
+    limit: usize,
+) -> Result<JobPage> {
+    let needle = query.to_lowercase();
+    let mut st =
+        c.prepare("SELECT data FROM jobs WHERE owner=?1 ORDER BY created_at DESC,id DESC")?;
+    let mut rows = st.query([owner])?;
+    let mut counts = JobPhaseCounts::default();
+    let mut jobs = Vec::with_capacity(limit + 1);
+    let cursor_id = cursor.map(|x| x.id.to_string());
+    while let Some(r) = rows.next()? {
+        let raw: String = r.get(0)?;
+        let entry: JobEntry = serde_json::from_str(&raw)?;
+        let rec = entry.record;
+        if !rec.filename.to_lowercase().contains(&needle) {
+            continue;
+        }
+        counts.all += 1;
+        match rec.status {
+            JobStatus::Queued => counts.queued += 1,
+            JobStatus::StartingModel | JobStatus::Translating | JobStatus::Writing => {
+                counts.in_progress += 1;
+            }
+            JobStatus::Completed if rec.failed_segments == 0 => counts.completed += 1,
+            JobStatus::Completed => counts.partial += 1,
+            JobStatus::Cancelled => counts.cancelled += 1,
+            JobStatus::Failed => counts.failed += 1,
+        }
+        if !job_matches_phase(&rec, phase) {
+            continue;
+        }
+        if let (Some(cur), Some(cid)) = (cursor, cursor_id.as_deref()) {
+            let rec_id = rec.id.to_string();
+            let after_cursor = rec.created_at < cur.created_at
+                || (rec.created_at == cur.created_at && rec_id.as_str() < cid);
+            if !after_cursor {
+                continue;
+            }
+        }
+        if jobs.len() <= limit {
+            jobs.push(rec);
+        }
+    }
+    let total = match phase {
+        None => counts.all,
+        Some(JobPhase::Queued) => counts.queued,
+        Some(JobPhase::InProgress) => counts.in_progress,
+        Some(JobPhase::Completed) => counts.completed,
+        Some(JobPhase::Partial) => counts.partial,
+        Some(JobPhase::Cancelled) => counts.cancelled,
+        Some(JobPhase::Failed) => counts.failed,
+    };
+    let more = jobs.len() > limit;
+    jobs.truncate(limit);
+    let next_cursor = more.then(|| jobs.last()).flatten().map(|j| JobCursor {
+        created_at: j.created_at,
+        id: j.id,
+    });
+    Ok(JobPage {
+        jobs,
+        next_cursor,
+        total,
+        counts,
+    })
 }
 
 fn load_job(conn: &Connection, owner: Option<&str>, id: Uuid) -> Result<Option<JobEntry>> {
@@ -681,25 +828,27 @@ pub(crate) async fn sweep_terminal_jobs(state: &AppState, retention: Duration) {
             if state.running.lock().await.contains_key(&cand.record.id) {
                 continue;
             }
-            let Ok(Some(e)) = state.store.get(cand.owner.clone(), cand.record.id).await else {
-                continue;
+            let deleted = match state
+                .store
+                .delete_expired_terminal(cand.owner.clone(), cand.record.id, cutoff)
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    warn!(id = %cand.record.id, %err, "delete expired terminal job");
+                    continue;
+                }
             };
-            if !e.record.status.is_terminal() || e.record.updated_at >= cutoff {
+            if !deleted {
                 continue;
             }
-            if let Err(err) = tokio::fs::remove_dir_all(&e.dir).await
+            if let Err(err) = tokio::fs::remove_dir_all(&cand.dir).await
                 && err.kind() != std::io::ErrorKind::NotFound
             {
-                warn!(id = %e.record.id, %err, "remove expired job dir");
-                continue;
+                warn!(id = %cand.record.id, %err, "remove expired job dir");
             }
-            removed += usize::from(
-                state
-                    .store
-                    .delete_terminal(e.owner, e.record.id)
-                    .await
-                    .unwrap_or(false),
-            );
+            state.events.emit_deleted(&cand.owner, cand.record.id);
+            removed += 1;
         }
         swept += removed;
         if removed == 0 || n < JOB_SWEEP_BATCH {

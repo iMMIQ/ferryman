@@ -234,6 +234,7 @@ function retireRow(el: Element) {
 
 async function action(j: Job, act: "retry" | "cancel" | "delete") {
   if (act === "delete") return void (deleting.value = true);
+  deleting.value = false;
   await props.store.act(j.id, act);
   if (detailId.value === j.id) void fetchDetail(j.id);
 }

@@ -56,17 +56,33 @@ impl ZipDoc {
     }
 
     pub fn write(&self, path: &Path, mimetype_first: bool) -> Result<()> {
+        self.write_with_overrides(path, mimetype_first, &std::collections::HashMap::new())
+    }
+
+    pub fn write_with_overrides(
+        &self,
+        path: &Path,
+        mimetype_first: bool,
+        overrides: &std::collections::HashMap<usize, Vec<u8>>,
+    ) -> Result<()> {
         let file = File::create(path).with_context(|| format!("create {}", path.display()))?;
         let mut zw = ZipWriter::new(file);
-        if mimetype_first && let Some(m) = self.entries.iter().find(|e| e.name == "mimetype") {
+        if mimetype_first
+            && let Some((idx, m)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .find(|(_, e)| e.name == "mimetype")
+        {
             let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
             zw.start_file("mimetype", stored)?;
-            zw.write_all(&m.data)?;
+            zw.write_all(overrides.get(&idx).map_or(&m.data[..], Vec::as_slice))?;
         }
-        for e in self
+        for (idx, e) in self
             .entries
             .iter()
-            .filter(|e| !(mimetype_first && e.name == "mimetype"))
+            .enumerate()
+            .filter(|(_, e)| !(mimetype_first && e.name == "mimetype"))
         {
             if e.is_dir {
                 zw.add_directory(&e.name, SimpleFileOptions::default())?;
@@ -75,7 +91,7 @@ impl ZipDoc {
                     &e.name,
                     SimpleFileOptions::default().compression_method(e.method),
                 )?;
-                zw.write_all(&e.data)?;
+                zw.write_all(overrides.get(&idx).map_or(&e.data[..], Vec::as_slice))?;
             }
         }
         zw.finish().context("finish zip")?;

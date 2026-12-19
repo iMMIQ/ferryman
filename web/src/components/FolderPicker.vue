@@ -47,12 +47,21 @@ const newFolder = ref(false);
 const name = ref("");
 let ctrl: AbortController | null = null;
 
+function parentOf(path: string): string | null {
+  const clean = path.replace(/^\/+|\/+$/g, "");
+  if (!clean) return null;
+  const idx = clean.lastIndexOf("/");
+  return idx < 0 ? "" : clean.slice(0, idx);
+}
+
 async function load(storage: Storage, path: string) {
   ctrl?.abort();
   const cur = (ctrl = new AbortController());
   Object.assign(s, {
     storage,
     path,
+    parent: parentOf(path),
+    entries: [],
     error: "",
     createError: "",
     loading: true,
@@ -331,11 +340,7 @@ async function create() {
     <div v-if="s.error" class="notice error" role="alert">
       <AppIcon name="alert" :size="16" />
       <span>{{ s.error }}</span>
-      <button
-        type="button"
-        class="btn-sm"
-        @click="load(s.storage, s.paths[s.storage])"
-      >
+      <button type="button" class="btn-sm" @click="load(s.storage, s.path)">
         {{ t("folder.retry") }}
       </button>
     </div>

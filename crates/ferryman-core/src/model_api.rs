@@ -118,9 +118,9 @@ impl ModelTarget {
                 "上下文至少为 512 tokens，输出上限须大于 0 且不超过上下文的一半".into(),
             ));
         }
-        if self.concurrency > Semaphore::MAX_PERMITS {
+        if self.concurrency == 0 || self.concurrency > Semaphore::MAX_PERMITS {
             return Err(CoreError::InvalidModelConfig(
-                "并发上限超出运行时支持范围".into(),
+                "并发上限须大于 0 且不超过运行时支持范围".into(),
             ));
         }
         Ok(())
@@ -157,6 +157,9 @@ impl RequestLimits {
         {
             return sem.clone();
         }
+        if models.len() >= 256 {
+            models.retain(|_, (_, sem)| Arc::strong_count(sem) > 1);
+        }
         let sem = Arc::new(Semaphore::new(limit));
         models.insert(key, (limit, sem.clone()));
         sem
@@ -185,12 +188,14 @@ pub fn normalize_base_url(value: &str) -> Result<String, CoreError> {
             "API 地址须为 HTTP(S) URL，不能包含账号、密码、查询参数或片段".into(),
         ));
     }
-    let path = url
-        .path()
-        .trim_end_matches('/')
-        .strip_suffix("/chat/completions")
-        .unwrap_or_else(|| url.path().trim_end_matches('/'));
-    let path = if path.is_empty() { "/v1" } else { path }.to_string();
+    let raw_path = url.path().trim_end_matches('/');
+    let path = match raw_path.strip_suffix("/chat/completions") {
+        Some("") => "/chat/completions",
+        Some(prefix) => prefix,
+        None if raw_path.is_empty() => "/v1",
+        None => raw_path,
+    }
+    .to_string();
     url.set_path(&path);
     Ok(url.to_string().trim_end_matches('/').to_string())
 }
@@ -228,6 +233,15 @@ mod tests {
         assert_eq!(
             normalize_base_url("https://api.example.com/v1/chat/completions").unwrap(),
             "https://api.example.com/v1"
+        );
+        assert_eq!(
+            normalize_base_url("https://api.example.com/chat/completions").unwrap(),
+            "https://api.example.com/chat/completions"
+        );
+        assert!(
+            ModelTarget::from_endpoint("https://api.example.com/v1", "m", 0)
+                .validate()
+                .is_err()
         );
         assert_eq!(
             chat_url("https://api.example.com"),

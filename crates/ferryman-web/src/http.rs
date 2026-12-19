@@ -64,9 +64,15 @@ pub(crate) fn user_identity(
     h: &HeaderMap,
     allow_local: bool,
 ) -> std::result::Result<UserIdentity, StatusCode> {
+    #[cfg(feature = "lazycat")]
+    let hdr = h
+        .get("x-hc-user-id")
+        .or_else(|| h.get("safe_uid"))
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty());
+    #[cfg(not(feature = "lazycat"))]
     let hdr = h
         .get("safe_uid")
-        .or_else(|| h.get("x-hc-user-id"))
         .and_then(|v| v.to_str().ok())
         .filter(|v| !v.is_empty());
     let uid = hdr

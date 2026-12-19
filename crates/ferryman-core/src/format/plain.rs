@@ -44,6 +44,7 @@ impl Cue {
 
 pub struct PlainDoc {
     kind: PlainKind,
+    has_bom: bool,
     cues: Vec<Cue>,
 }
 
@@ -55,10 +56,14 @@ impl PlainDoc {
     }
 
     fn parse(src: &str, kind: PlainKind) -> Self {
-        let norm = src.replace("\r\n", "\n").replace('\r', "\n");
+        let (has_bom, stripped) = match src.strip_prefix('\u{FEFF}') {
+            Some(s) => (true, s),
+            None => (false, src),
+        };
+        let norm = stripped.replace("\r\n", "\n").replace('\r', "\n");
         let cues = match kind {
             PlainKind::Srt | PlainKind::Vtt => parse_timed(&norm),
-            PlainKind::Ass => parse_ass(&norm),
+            PlainKind::Ass => parse_ass(norm.strip_suffix('\n').unwrap_or(&norm)),
             PlainKind::Lrc => parse_lrc(&norm),
             PlainKind::Txt => norm
                 .split('\n')
@@ -75,7 +80,11 @@ impl PlainDoc {
                 })
                 .collect(),
         };
-        Self { kind, cues }
+        Self {
+            kind,
+            has_bom,
+            cues,
+        }
     }
 
     fn render(&self, tr: &HashMap<usize, String>, mode: OutputMode) -> String {
@@ -128,10 +137,15 @@ impl PlainDoc {
                 }
             }
         }
-        match self.kind {
+        let body = match self.kind {
             PlainKind::Srt | PlainKind::Vtt => out.join("\n\n") + "\n",
             PlainKind::Ass => out.join("\n") + "\n",
             PlainKind::Lrc | PlainKind::Txt => out.join("\n"),
+        };
+        if self.has_bom {
+            format!("\u{FEFF}{body}")
+        } else {
+            body
         }
     }
 }
@@ -193,7 +207,14 @@ fn parse_timed(norm: &str) -> Vec<Cue> {
     let (mut cues, mut block) = (Vec::new(), Vec::new());
     let flush = |block: &mut Vec<&str>, cues: &mut Vec<Cue>| {
         if block.iter().any(|l| !l.trim().is_empty()) {
-            if let Some(t) = block.iter().position(|l| l.contains("-->")) {
+            let is_vtt_note = block
+                .iter()
+                .find(|l| !l.trim().is_empty())
+                .is_some_and(|l| {
+                    let t = l.trim_start();
+                    t == "NOTE" || t.starts_with("NOTE ") || t.starts_with("NOTE\t")
+                });
+            if !is_vtt_note && let Some(t) = block.iter().position(|l| l.contains("-->")) {
                 cues.push(Cue {
                     framing: block[..=t].join("\n"),
                     text: block[t + 1..].join("\n"),
@@ -371,5 +392,18 @@ mod tests {
             OutputMode::Replace,
         );
         assert!(srt_nl.contains("第一行\n第二行") && !srt_nl.contains("第一行\n\n第二行"));
+
+        // UTF-8 BOM in LRC, single trailing newline in ASS, and WebVTT NOTE containing -->.
+        let bom_lrc = PlainDoc::parse("\u{FEFF}[00:01.00]Lyric\n", PlainKind::Lrc);
+        assert_eq!(bom_lrc.segments().len(), 1);
+        assert_eq!(bom_lrc.segments()[0].text, "Lyric");
+        assert!(!out.ends_with("\n\n"));
+
+        let note_vtt = PlainDoc::parse(
+            "WEBVTT\n\nNOTE ignore 00:00:01.000 --> 00:00:02.000\nstill note\n\n00:00:03.000 --> 00:00:04.000\nReal cue\n",
+            PlainKind::Vtt,
+        );
+        assert_eq!(note_vtt.segments().len(), 1);
+        assert_eq!(note_vtt.segments()[0].text, "Real cue");
     }
 }

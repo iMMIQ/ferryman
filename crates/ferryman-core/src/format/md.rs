@@ -31,20 +31,44 @@ impl MdDoc {
     }
 
     fn parse(source: String) -> Self {
-        let first = source.lines().next().unwrap_or("").trim();
+        let bom_len = if source.starts_with('\u{FEFF}') {
+            '\u{FEFF}'.len_utf8()
+        } else {
+            0
+        };
+        let body = &source[bom_len..];
+        let first = body.lines().next().unwrap_or("").trim();
         let offset = if matches!(first, "---" | "+++") {
+            let sep = if first == "---" { ':' } else { '=' };
             let mut end = 0;
             let mut closed = false;
-            for (i, line) in source.split_inclusive('\n').enumerate() {
+            let mut has_kv = false;
+            let mut valid = true;
+            for (i, line) in body.split_inclusive('\n').enumerate() {
                 end += line.len();
-                if i > 0 && line.trim() == first {
+                if i == 0 {
+                    continue;
+                }
+                let trimmed = line.trim();
+                if trimmed == first {
                     closed = true;
                     break;
                 }
+                if i == 1 && trimmed.is_empty() {
+                    valid = false;
+                    break;
+                }
+                if trimmed.contains(sep) {
+                    has_kv = true;
+                }
             }
-            if closed { end } else { 0 }
+            if closed && valid && has_kv {
+                bom_len + end
+            } else {
+                bom_len
+            }
         } else {
-            0
+            bom_len
         };
         let opts = Options::ENABLE_TABLES
             | Options::ENABLE_STRIKETHROUGH
@@ -52,6 +76,7 @@ impl MdDoc {
             | Options::ENABLE_FOOTNOTES;
         let (mut blocks, mut spans) = (Vec::new(), Vec::new());
         let (mut depth, mut opaque, mut block) = (0usize, 0usize, None);
+        let mut opaque_links = Vec::new();
         for (event, range) in Parser::new_ext(&source[offset..], opts).into_offset_iter() {
             let range = range.start + offset..range.end + offset;
             match event {
@@ -64,29 +89,35 @@ impl MdDoc {
                         ));
                     }
                     depth += 1;
-                    if matches!(
-                        tag,
-                        Tag::CodeBlock(_)
-                            | Tag::HtmlBlock
-                            | Tag::MetadataBlock(_)
-                            | Tag::Link {
-                                link_type: LinkType::Autolink | LinkType::Email,
-                                ..
+                    match tag {
+                        Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::MetadataBlock(_) => {
+                            opaque += 1;
+                        }
+                        Tag::Link { link_type, .. } => {
+                            let is_opaque = matches!(
+                                link_type,
+                                LinkType::Autolink
+                                    | LinkType::Email
+                                    | LinkType::Shortcut
+                                    | LinkType::Collapsed
+                            );
+                            opaque_links.push(is_opaque);
+                            if is_opaque {
+                                opaque += 1;
                             }
-                    ) {
-                        opaque += 1;
+                        }
+                        _ => {}
                     }
                 }
                 Event::End(tag) => {
-                    if matches!(
-                        tag,
-                        TagEnd::CodeBlock
-                            | TagEnd::HtmlBlock
-                            | TagEnd::MetadataBlock(_)
-                            | TagEnd::Link
-                    ) && opaque > 0
-                    {
-                        opaque -= 1;
+                    match tag {
+                        TagEnd::CodeBlock | TagEnd::HtmlBlock | TagEnd::MetadataBlock(_) => {
+                            opaque = opaque.saturating_sub(1);
+                        }
+                        TagEnd::Link if opaque_links.pop().unwrap_or(false) => {
+                            opaque = opaque.saturating_sub(1);
+                        }
+                        _ => {}
                     }
                     depth -= 1;
                     if depth == 0
@@ -224,5 +255,27 @@ mod tests {
         let hr_doc = MdDoc::parse("---\n\nParagraph after rule.\n".into());
         assert_eq!(hr_doc.segments().len(), 1);
         assert_eq!(hr_doc.segments()[0].text, "Paragraph after rule.");
+
+        // Two thematic breaks must not swallow content between them.
+        let two_hr = MdDoc::parse("---\n\nChapter 1\n\n---\n\nChapter 2\n".into());
+        let texts: Vec<_> = two_hr.segments().into_iter().map(|s| s.text).collect();
+        assert_eq!(texts, vec!["Chapter 1", "Chapter 2"]);
+
+        // UTF-8 BOM before YAML frontmatter still protects frontmatter.
+        let bom_doc = MdDoc::parse("\u{FEFF}---\ntitle: Keep\n---\n\nBody.\n".into());
+        assert_eq!(bom_doc.segments().len(), 1);
+        assert_eq!(bom_doc.segments()[0].text, "Body.");
+
+        // Shortcut and collapsed reference links stay intact.
+        let ref_doc = MdDoc::parse(
+            "See [Example] and [Other][].\n\n[Example]: https://example.com\n[Other]: https://other.test\n"
+                .into(),
+        );
+        let ref_segs = ref_doc.segments();
+        assert!(
+            ref_segs
+                .iter()
+                .all(|s| s.text != "Example" && s.text != "Other")
+        );
     }
 }

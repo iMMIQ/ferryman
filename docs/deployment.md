@@ -52,7 +52,7 @@ For Lazycat MicroServer LPK builds (`--features lazycat`) and delegated model di
 
 Every API request requires a resolved user identity:
 
-- **Authenticated proxy mode (`FERRYMAN_ALLOW_LOCAL_USER=false`, default)**: the backend reads the user ID from the `safe_uid` header (falling back to `x-hc-user-id`). Missing headers return HTTP `401`; unsafe UIDs containing `/`, `\`, `\0`, `.`, or `..` return HTTP `400`.
+- **Authenticated proxy mode (`FERRYMAN_ALLOW_LOCAL_USER=false`, default)**: standalone builds read the user ID exclusively from `safe_uid`, while `--features lazycat` builds read `x-hc-user-id` (falling back to `safe_uid`). Missing headers return HTTP `401`; unsafe UIDs containing `/`, `\`, `\0`, `.`, or `..` return HTTP `400`.
 - **Single-user / local mode (`FERRYMAN_ALLOW_LOCAL_USER=true`)**: requests without identity headers fall back to `local-development-user`. Do **not** expose single-user mode directly to the public internet without an authenticating reverse proxy.
 
 **Storage confinement**:

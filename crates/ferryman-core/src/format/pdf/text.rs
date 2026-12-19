@@ -119,6 +119,9 @@ impl Fonts {
         let mut fonts = vec![primary];
         if let Some(paths) = std::env::var_os("FERRYMAN_PDF_FALLBACK_FONTS") {
             for p in std::env::split_paths(&paths) {
+                if p.as_os_str().is_empty() {
+                    continue;
+                }
                 fonts.push(PdfFont::load(&p)?);
             }
         }
@@ -268,7 +271,22 @@ impl Fonts {
     }
 
     pub(super) fn layout(&self, text: &str, width: f64, height: f64, init: f64) -> Result<Layout> {
-        let mut size = init.max(super::TR_MIN_SIZE);
+        let safe_init = if init.is_finite() && init > 0.0 {
+            init.min(1000.0)
+        } else {
+            12.0
+        };
+        let width = if width.is_finite() && width > 0.0 {
+            width
+        } else {
+            100.0
+        };
+        let height = if height.is_finite() && height > 0.0 {
+            height
+        } else {
+            100.0
+        };
+        let mut size = safe_init.max(super::TR_MIN_SIZE);
         loop {
             let mut lines = Vec::new();
             let bidi = BidiInfo::new(text, None);
@@ -283,7 +301,11 @@ impl Fonts {
             {
                 return Ok(Layout { size, lines });
             }
-            size = (size * 0.94).max(super::TR_MIN_SIZE);
+            let next = (size * 0.94).max(super::TR_MIN_SIZE);
+            if next >= size {
+                return Ok(Layout { size, lines });
+            }
+            size = next;
         }
     }
 }

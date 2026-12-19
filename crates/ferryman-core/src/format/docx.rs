@@ -72,10 +72,14 @@ fn parse_paragraphs(xml: &str) -> Result<(Vec<Par>, Vec<usize>)> {
                 continue;
             }
             if t.has_tag_name((W_NS, "t")) {
-                let value = t.text().unwrap_or("");
-                text.push_str(value);
+                let value: String = t
+                    .children()
+                    .filter(|c| c.is_text())
+                    .filter_map(|c| c.text())
+                    .collect();
+                text.push_str(&value);
                 if !value.is_empty() {
-                    runs.push(text_run(xml, t, value));
+                    runs.push(text_run(xml, t, &value));
                 }
             } else if t.has_tag_name((W_NS, "tab")) {
                 text.push('\t');
@@ -301,5 +305,18 @@ mod tests {
                 );
             }
         }
+
+        // XML comments inside <w:t> must not drop trailing text.
+        let comment_in = dir.path().join("comment.docx");
+        let comment_xml = format!(
+            r#"<w:document xmlns:w="{W_NS}"><w:body><w:p><w:r><w:t>Hello<!-- note --> world</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        let mut zw2 = zip::ZipWriter::new(std::fs::File::create(&comment_in).unwrap());
+        zw2.start_file("word/document.xml", SimpleFileOptions::default())
+            .unwrap();
+        zw2.write_all(comment_xml.as_bytes()).unwrap();
+        zw2.finish().unwrap();
+        let comment_doc = DocxDoc::open(&comment_in).unwrap();
+        assert_eq!(comment_doc.segments()[0].text, "Hello world");
     }
 }

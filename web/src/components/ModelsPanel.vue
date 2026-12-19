@@ -215,11 +215,17 @@ const save = () =>
     toast.success(t("models.toastSaved"));
   });
 
-const remove = (id: string) =>
-  runBusy(async () => {
+const remove = async (id: string) => {
+  busy.value = true;
+  try {
     await props.store.remove(id);
     toast.info(t("models.toastRemoved"));
-  });
+  } catch (e) {
+    toast.error(errorText(e));
+  } finally {
+    busy.value = false;
+  }
+};
 
 const revealInvalid = (e: Event) => {
   const d = (e.target as HTMLElement).closest("details");
@@ -277,6 +283,14 @@ const revealInvalid = (e: Event) => {
     >
       <AppIcon name="alert" :size="16" />
       <span>{{ store.state.error || store.error.value }}</span>
+      <button
+        v-if="!store.connected.value"
+        type="button"
+        class="btn-sm"
+        @click="store.reload()"
+      >
+        {{ t("models.retry") }}
+      </button>
     </div>
     <div v-if="store.state.partial" class="notice warn" role="status">
       <AppIcon name="info" :size="16" />

@@ -39,7 +39,7 @@ def elf_info(data):
     with tempfile.NamedTemporaryFile() as f:
         f.write(data)
         f.flush()
-        return subprocess.check_output(["readelf", "-d", "-V", f.name], text=True, env={"LC_ALL": "C"})
+        return subprocess.check_output(["readelf", "-d", "-V", f.name], text=True, env={**os.environ, "LC_ALL": "C"})
 
 
 def validate_payload(files):

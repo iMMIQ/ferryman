@@ -301,6 +301,22 @@ const zh = {
   "time.hoursAgo": "{n} 小时前",
   "time.daysAgo": "{n} 天前",
   "common.none": "—",
+  "api.invalidJson": "服务返回了无效的 JSON 数据。",
+  "api.requestFailed": "请求失败 ({status})",
+  "api.unexpectedResponse": "服务返回了非预期的数据，请刷新后重试。",
+  "api.timeout": "请求超时，请重试。",
+  "api.cancelled": "请求已取消",
+  "api.network": "连接中断，请检查网络后重试。",
+  "api.uploadUnconfirmed":
+    "服务未返回有效的任务记录，提交结果尚未确认；请先刷新任务列表核实。",
+  "api.uploadFailed": "上传失败 ({status})",
+  "api.uploadNetwork": "上传连接中断，请重试。",
+  "api.uploadTimeout": "上传超时，请重试。",
+  "api.uploadAborted": "已取消上传；已经加入队列的任务不会取消。",
+  "api.genericError": "请求失败，请重试。",
+  "create.errUnavailableModel": "当前所选模型不可用，请切换其他可用模型",
+  "create.errEmptyTarget": "请填写目标语言",
+  "models.retry": "重试连接",
 } as const;
 
 export type MessageKey = keyof typeof zh;
@@ -611,6 +627,24 @@ const en: Record<MessageKey, string> = {
   "time.hoursAgo": "{n}h ago",
   "time.daysAgo": "{n}d ago",
   "common.none": "—",
+  "api.invalidJson": "Server returned invalid JSON data.",
+  "api.requestFailed": "Request failed ({status})",
+  "api.unexpectedResponse":
+    "Server returned an unexpected response; refresh and try again.",
+  "api.timeout": "Request timed out; please try again.",
+  "api.cancelled": "Request cancelled",
+  "api.network": "Connection interrupted; check your network and try again.",
+  "api.uploadUnconfirmed":
+    "Server did not return a valid job record; refresh the jobs list to confirm.",
+  "api.uploadFailed": "Upload failed ({status})",
+  "api.uploadNetwork": "Upload connection interrupted; please try again.",
+  "api.uploadTimeout": "Upload timed out; please try again.",
+  "api.uploadAborted": "Upload cancelled; jobs already queued will continue.",
+  "api.genericError": "Request failed; please try again.",
+  "create.errUnavailableModel":
+    "The selected model is unavailable; choose another model.",
+  "create.errEmptyTarget": "Please enter a target language.",
+  "models.retry": "Retry",
 };
 
 const ja: Record<MessageKey, string> = {
@@ -917,6 +951,27 @@ const ja: Record<MessageKey, string> = {
   "time.hoursAgo": "{n} 時間前",
   "time.daysAgo": "{n} 日前",
   "common.none": "—",
+  "api.invalidJson": "サーバーから無効な JSON データが返されました。",
+  "api.requestFailed": "リクエストに失敗しました ({status})",
+  "api.unexpectedResponse":
+    "予期しないレスポンスが返されました。更新して再試行してください。",
+  "api.timeout": "リクエストがタイムアウトしました。再試行してください。",
+  "api.cancelled": "リクエストがキャンセルされました",
+  "api.network":
+    "接続が中断されました。ネットワークを確認して再試行してください。",
+  "api.uploadUnconfirmed":
+    "有効なタスク記録が返されませんでした。タスク一覧を更新して確認してください。",
+  "api.uploadFailed": "アップロードに失敗しました ({status})",
+  "api.uploadNetwork": "アップロード接続が中断されました。再試行してください。",
+  "api.uploadTimeout":
+    "アップロードがタイムアウトしました。再試行してください。",
+  "api.uploadAborted":
+    "アップロードをキャンセルしました。すでにキューに入ったタスクは継続されます。",
+  "api.genericError": "リクエストに失敗しました。再試行してください。",
+  "create.errUnavailableModel":
+    "選択中のモデルは利用できません。別のモデルを選択してください。",
+  "create.errEmptyTarget": "翻訳先言語を入力してください。",
+  "models.retry": "再接続",
 };
 
 export const dictionaries: Record<Locale, Record<MessageKey, string>> = {

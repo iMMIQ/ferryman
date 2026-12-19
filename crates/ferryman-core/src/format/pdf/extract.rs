@@ -124,7 +124,12 @@ impl OutputDev for GeoCollector {
         _: Option<(f64, f64, f64, f64)>,
     ) -> Result<(), pdf_extract::OutputError> {
         self.flush();
-        self.media = Some((mb.llx, mb.lly, mb.urx, mb.ury));
+        self.media = Some((
+            mb.llx.min(mb.urx),
+            mb.lly.min(mb.ury),
+            mb.llx.max(mb.urx),
+            mb.lly.max(mb.ury),
+        ));
         Ok(())
     }
     fn end_page(&mut self) -> Result<(), pdf_extract::OutputError> {
@@ -155,6 +160,10 @@ impl OutputDev for GeoCollector {
                 .abs()
                 .sqrt()
                 .max(1e-6);
+        if !size.is_finite() || size <= 0.0 {
+            return Ok(());
+        }
+        let size = size.clamp(0.5, 1000.0);
         let angle = trm.m12.atan2(trm.m11);
         let (x, y) = rot(-angle, trm.m31, trm.m32);
         let adv = width * size;
@@ -347,6 +356,7 @@ fn can_continue(
 ) -> bool {
     let smax = l.size.max(b.size);
     (l.size - b.size).abs() <= 0.18 * smax
+        && (l.angle - b.angle).abs() <= 0.1
         && l.max_gap <= 6.0 * smax
         && b.max_gap <= 6.0 * smax
         && !is_page_num(&l.text)

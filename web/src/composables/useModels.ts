@@ -1,4 +1,4 @@
-import { computed, reactive, onMounted } from "vue";
+import { computed, reactive, onMounted, onUnmounted } from "vue";
 import { api, json } from "../lib/api";
 import { errorText } from "../lib/format";
 import type { ModelsResponse } from "../lib/generated/ModelsResponse";
@@ -18,19 +18,40 @@ export function useModels() {
     pending: false,
   });
 
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+
   const models = computed(() => state.data?.models ?? []);
   const discoveryEnabled = computed(
     () => state.data?.discovery_enabled === true,
   );
 
-  async function load() {
+  function scheduleRetry() {
+    if (disposed || state.connected) return;
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (!disposed && !state.connected && !document.hidden) {
+        void load();
+      }
+    }, 5000);
+  }
+
+  async function load(): Promise<boolean> {
     try {
       state.data = await api<ModelsResponse>("/api/models");
       state.connected = true;
       state.loadError = "";
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      return true;
     } catch (e) {
       state.connected = false;
       state.loadError = errorText(e);
+      scheduleRetry();
+      return false;
     } finally {
       state.loaded = true;
     }
@@ -48,7 +69,10 @@ export function useModels() {
       );
       state.warnings = res.warnings;
       state.partial = res.partial;
-      await load();
+      const ok = await load();
+      if (!ok) {
+        state.error = state.loadError;
+      }
     } catch (e) {
       state.error = errorText(e);
     } finally {
@@ -56,9 +80,24 @@ export function useModels() {
     }
   }
 
+  const onVis = () => {
+    if (!document.hidden && !state.connected) {
+      void load().then((ok) => {
+        if (ok && discoveryEnabled.value) void discover();
+      });
+    }
+  };
+
   onMounted(async () => {
+    document.addEventListener("visibilitychange", onVis);
     await load();
     if (state.connected && discoveryEnabled.value) void discover();
+  });
+
+  onUnmounted(() => {
+    disposed = true;
+    if (retryTimer) clearTimeout(retryTimer);
+    document.removeEventListener("visibilitychange", onVis);
   });
 
   return {
@@ -66,6 +105,7 @@ export function useModels() {
     models,
     discoveryEnabled,
     discover,
+    reload: load,
     save: async (r: CustomModelRequest) => {
       await api("/api/models", json(r));
       await load();

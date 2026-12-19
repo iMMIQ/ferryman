@@ -4,11 +4,13 @@ All notable changes to Ferryman are documented in this file.
 
 ## Unreleased
 
+## 0.5.0
+
 ### Added
 
 - Real-time per-user job updates via Server-Sent Events (`/api/jobs/events`) with adaptive polling fallback in the Web UI.
 - Optional at-rest AEAD encryption (`ChaCha20-Poly1305`) for stored model API keys via `FERRYMAN_SECRET_KEY`.
-- SQLite health endpoints (`/healthz` and `/api/healthz`), graceful shutdown handling (`SIGINT`/`SIGTERM`), submission receipt retention cleanup, and bounded per-user cache eviction (`FERRYMAN_CACHE_MAX_BYTES`, `FERRYMAN_CACHE_TTL_SECONDS`).
+- SQLite health endpoints (`/healthz` and `/api/healthz`), built-in `ferryman-web --healthcheck`, graceful shutdown handling (`SIGINT`/`SIGTERM`), submission receipt retention cleanup, and bounded per-user cache eviction (`FERRYMAN_CACHE_MAX_BYTES`, `FERRYMAN_CACHE_TTL_SECONDS`).
 - EPUB `--mode replace` (translation-only output) preserving chapter markup, links, images, and inline styling.
 - Automated documentation drift checks (`bun run docs:check`) and trilingual README entry points (`README.md`, `README.zh-CN.md`, `README.ja.md`).
 
@@ -17,6 +19,7 @@ All notable changes to Ferryman are documented in this file.
 - Split the repository into a 3-crate Cargo workspace (`ferryman-core`, `ferryman-cli`, `ferryman-web`) and consolidated Dockerfiles under `docker/`.
 - Unified CLI and Web translation clients on OpenAI-compatible Chat Completions with versioned `PromptAdapter` strategies (`generic` and `index-translate`).
 - Migrated frontend tooling, scripts, and lockfile management to Bun with a 7-day minimum release age check (`bun run deps:check-age`) covering both `Cargo.lock` and `bun.lock`.
+- Optimized builds and delivery: unified `rustls` on `ring`, gated `ts-rs` behind `ts-export`, added precompressed gzip/brotli frontend assets, slimmed standalone Docker image to `FROM scratch` (~32 MB), and switched CI/Release builds to `[profile.dist]` and native multi-arch Docker builds.
 - Documented `LGPL-3.0-or-later` licensing (`COPYING.LESSER` and `COPYING`).
 
 ### Removed

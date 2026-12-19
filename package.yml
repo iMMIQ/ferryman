@@ -1,5 +1,5 @@
 package: cloud.lazycat.app.ferryman
-version: 0.4.2
+version: 0.5.0
 name: Ferryman
 description: 通过已部署模型或自定义 API 翻译上传文件、用户文稿或网盘挂载目录，并保存双语或纯译文结果
 author: iMMIQ

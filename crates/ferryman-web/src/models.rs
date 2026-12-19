@@ -8,7 +8,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use ferryman::model_api::{ModelTarget, PromptAdapter, normalize_base_url};
+use ferryman::model_api::{MAX_CONCURRENCY, ModelTarget, PromptAdapter, normalize_base_url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
@@ -104,16 +104,16 @@ async fn find_model(state: &AppState, owner: &str, id: &str) -> Result<Option<St
 
 fn effective_concurrency(m: &StoredModel) -> Result<usize> {
     let limit = if m.info.source == "discovered" {
-        m.info.server_max_active.map(|v| v as usize).context(
-            "服务端未报告并发上限，请刷新发现；仍无法获取时请添加自定义 API 并指定请求并发",
-        )?
+        m.info
+            .server_max_active
+            .map(|v| (v as usize).min(MAX_CONCURRENCY))
+            .context(
+                "服务端未报告并发上限，请刷新发现；仍无法获取时请添加自定义 API 并指定请求并发",
+            )?
     } else {
         m.info.target.concurrency
     };
-    ensure!(
-        limit > 0 && limit <= tokio::sync::Semaphore::MAX_PERMITS,
-        "请求并发上限无效"
-    );
+    ensure!(limit > 0 && limit <= MAX_CONCURRENCY, "请求并发上限无效");
     Ok(limit)
 }
 
@@ -140,6 +140,7 @@ pub(crate) async fn resolve_execution(
         m.info.target.base_url == target.base_url,
         "模型 API 地址已更改，请重新提交任务"
     );
+    validate_destination(&target.base_url, false).await?;
     Ok((m.api_key.clone(), effective_concurrency(&m)?))
 }
 
@@ -181,6 +182,9 @@ pub(super) async fn save(
         concurrency: r.concurrency,
     };
     target.validate().map_err(AppError::bad)?;
+    validate_destination(&target.base_url, false)
+        .await
+        .map_err(AppError::bad)?;
     let existing = find_model(&s, &id.owner, &target.id)
         .await
         .map_err(|_| AppError::internal("无法读取模型配置"))?;
@@ -244,25 +248,36 @@ fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-async fn validate_probe_destination(base_url: &str) -> Result<()> {
+async fn validate_destination(
+    base_url: &str,
+    require_dns: bool,
+) -> Result<Option<(String, Vec<std::net::SocketAddr>)>> {
     let url = reqwest::Url::parse(base_url)?;
     let host = url.host_str().context("API 地址缺少主机名")?;
-    let host_lower = host.to_ascii_lowercase();
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
     ensure!(
         host_lower != "metadata.google.internal" && host_lower != "metadata",
         "禁止访问元数据服务地址"
     );
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
         ensure!(!is_blocked_ip(ip), "禁止访问链路本地或未指定地址");
-        return Ok(());
+        return Ok(None);
     }
     let port = url.port_or_known_default().unwrap_or(80);
-    if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
-        for addr in addrs {
-            ensure!(!is_blocked_ip(addr.ip()), "禁止访问链路本地或未指定地址");
+    match tokio::net::lookup_host((host, port)).await {
+        Ok(addrs) => {
+            let resolved: Vec<std::net::SocketAddr> = addrs.collect();
+            for addr in &resolved {
+                ensure!(!is_blocked_ip(addr.ip()), "禁止访问链路本地或未指定地址");
+            }
+            if require_dns {
+                ensure!(!resolved.is_empty(), "无法解析模型 API 主机名");
+            }
+            Ok((!resolved.is_empty()).then(|| (host.to_string(), resolved)))
         }
+        Err(_) if require_dns => anyhow::bail!("无法解析模型 API 主机名"),
+        Err(_) => Ok(None),
     }
-    Ok(())
 }
 
 pub(super) async fn probe(
@@ -272,7 +287,16 @@ pub(super) async fn probe(
 ) -> AppResult {
     let res: Result<ProbeResponse> = async {
         let base_url = normalize_base_url(&r.base_url)?;
-        validate_probe_destination(&base_url).await?;
+        let pinned = validate_destination(&base_url, true).await?;
+        let probe_client = if let Some((host, addrs)) = pinned {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(30))
+                .resolve_to_addrs(&host, &addrs)
+                .build()?
+        } else {
+            s.config.client.clone()
+        };
         let mut key = r.api_key.clone().unwrap_or_default();
         if r.api_key.is_none()
             && let Some(mid) = &r.id
@@ -285,7 +309,7 @@ pub(super) async fn probe(
         let models_base = base_url
             .strip_suffix("/chat/completions")
             .unwrap_or(&base_url);
-        let resp = authorized(s.config.client.get(format!("{models_base}/models")), &key)
+        let resp = authorized(probe_client.get(format!("{models_base}/models")), &key)
             .send()
             .await
             .context("无法连接模型 API")?;
@@ -301,7 +325,7 @@ pub(super) async fn probe(
             .iter()
             .filter_map(|m| m["id"].as_str().map(str::to_string))
             .collect();
-        let context_length = health_metadata(&s.config.client, &base_url, &key)
+        let context_length = health_metadata(&probe_client, &base_url, &key)
             .await
             .ok()
             .and_then(|v| v["max_context"].as_u64())
@@ -570,7 +594,7 @@ async fn discover_models(
                     .and_then(|v| u32::try_from(v).ok())
                     .filter(|&v| v > 0 && (v as usize) <= tokio::sync::Semaphore::MAX_PERMITS);
                 if let Some(lim) = m.info.server_max_active {
-                    let lim_usize = (lim as usize).min(tokio::sync::Semaphore::MAX_PERMITS);
+                    let lim_usize = (lim as usize).min(MAX_CONCURRENCY);
                     m.info.target.concurrency = lim_usize;
                     state.request_limits.for_model(&m.info.target, lim_usize);
                 }

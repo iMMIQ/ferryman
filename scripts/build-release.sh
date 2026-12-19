@@ -18,7 +18,7 @@ mkdir -p build dist
 STAGE=$(mktemp -d "$REPO_ROOT/build/.stage-web.XXXXXX")
 trap 'rm -rf "$STAGE"' EXIT
 trap 'exit 1' HUP INT TERM
-CARGO_TARGET_DIR=$(CDPATH= cd -- "${CARGO_TARGET_DIR:-$REPO_ROOT/target}" 2>/dev/null || { mkdir -p "${CARGO_TARGET_DIR:-$REPO_ROOT/target}" && cd -- "${CARGO_TARGET_DIR:-$REPO_ROOT/target}"; } && pwd)
+CARGO_TARGET_DIR=$(CDPATH= cd -- "${CARGO_TARGET_DIR:-$REPO_ROOT/target}" 2>/dev/null || { mkdir -p "${CARGO_TARGET_DIR:-$REPO_ROOT/target}" && CDPATH= cd -- "${CARGO_TARGET_DIR:-$REPO_ROOT/target}"; } && pwd)
 export CARGO_TARGET_DIR
 
 mkdir -p "$STAGE/web-libs" "$STAGE/fonts"

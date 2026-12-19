@@ -599,6 +599,10 @@ async fn directory_jobs(
                 .max_depth(MAX_DIRECTORY_DEPTH)
                 .follow_links(false)
                 .follow_root_links(false)
+                .into_iter()
+                .filter_entry(|entry| {
+                    entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
+                })
             {
                 visited += 1;
                 ensure!(

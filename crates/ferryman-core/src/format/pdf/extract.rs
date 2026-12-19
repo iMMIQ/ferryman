@@ -124,23 +124,33 @@ impl OutputDev for GeoCollector {
         _: Option<(f64, f64, f64, f64)>,
     ) -> Result<(), pdf_extract::OutputError> {
         self.flush();
-        self.media = Some((
-            mb.llx.min(mb.urx),
-            mb.lly.min(mb.ury),
-            mb.llx.max(mb.urx),
-            mb.lly.max(mb.ury),
-        ));
+        let (llx, lly, urx, ury) = if mb.llx.is_finite()
+            && mb.lly.is_finite()
+            && mb.urx.is_finite()
+            && mb.ury.is_finite()
+            && (mb.llx as f32).is_finite()
+            && (mb.lly as f32).is_finite()
+            && (mb.urx as f32).is_finite()
+            && (mb.ury as f32).is_finite()
+        {
+            (
+                mb.llx.min(mb.urx),
+                mb.lly.min(mb.ury),
+                mb.llx.max(mb.urx),
+                mb.lly.max(mb.ury),
+            )
+        } else {
+            (0.0, 0.0, 612.0, 792.0)
+        };
+        self.media = Some((llx, lly, urx, ury));
         Ok(())
     }
     fn end_page(&mut self) -> Result<(), pdf_extract::OutputError> {
         self.flush();
         if let Some(m) = self.media.take() {
-            self.lines.sort_by(|a, b| {
-                ((b.y * 2.0).round() as i64)
-                    .cmp(&((a.y * 2.0).round() as i64))
-                    .then_with(|| a.x0.total_cmp(&b.x0))
-            });
-            self.pages.push((m, std::mem::take(&mut self.lines)));
+            let mut lines = std::mem::take(&mut self.lines);
+            sort_lines_reading_order(&mut lines, m);
+            self.pages.push((m, lines));
         }
         Ok(())
     }
@@ -155,18 +165,28 @@ impl OutputDev for GeoCollector {
         if ch.is_empty() {
             return Ok(());
         }
-        let size = font_size
+        let size = font_size.abs()
             * (trm.m11 * trm.m22 - trm.m12 * trm.m21)
                 .abs()
                 .sqrt()
                 .max(1e-6);
-        if !size.is_finite() || size <= 0.0 {
+        if !size.is_finite() || size <= 0.0 || !width.is_finite() || !spacing.is_finite() {
             return Ok(());
         }
         let size = size.clamp(0.5, 1000.0);
         let angle = trm.m12.atan2(trm.m11);
         let (x, y) = rot(-angle, trm.m31, trm.m32);
         let adv = width * size;
+        if !angle.is_finite()
+            || !x.is_finite()
+            || !y.is_finite()
+            || !adv.is_finite()
+            || !(x as f32).is_finite()
+            || !(y as f32).is_finite()
+            || !((x + adv) as f32).is_finite()
+        {
+            return Ok(());
+        }
         let same = !self.buf.is_empty()
             && (y - self.y).abs() <= size.max(self.size) * 0.35
             && (angle - self.angle).abs() <= 0.1
@@ -415,17 +435,165 @@ impl Para {
     }
 }
 
-pub(super) fn build_paragraphs(lines: Vec<RawLine>) -> Vec<Para> {
-    let Some(cols) = page_cols(&lines) else {
+fn sort_top_down(lines: &mut [RawLine]) {
+    lines.sort_by(|a, b| {
+        ((b.y * 2.0).round() as i64)
+            .cmp(&((a.y * 2.0).round() as i64))
+            .then_with(|| a.x0.total_cmp(&b.x0))
+    });
+}
+
+fn find_two_column_gutter(lines: &[RawLine], media: MediaBoxGeo) -> Option<f64> {
+    if lines.len() < 4 {
+        return None;
+    }
+    let page_w = (media.2 - media.0).max(1.0);
+    let min_x = media.0 + page_w * 0.25;
+    let max_x = media.0 + page_w * 0.75;
+    let min_gutter = (page_w * 0.025).max(8.0);
+
+    // Collect narrow lines (< 60% of page width) to locate a clean vertical column gutter.
+    let narrow: Vec<&RawLine> = lines
+        .iter()
+        .filter(|l| (l.x1 - l.x0) < page_w * 0.6)
+        .collect();
+    if narrow.len() < 4 {
+        return None;
+    }
+    let mut intervals: Vec<(f64, f64)> = narrow.iter().map(|l| (l.x0, l.x1)).collect();
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut best_gutter: Option<(f64, f64)> = None;
+    let mut max_end = intervals[0].1;
+    for &(x0, x1) in &intervals[1..] {
+        if x0 - max_end >= min_gutter {
+            let mid = (max_end + x0) * 0.5;
+            if mid >= min_x && mid <= max_x {
+                let left_ys: Vec<f64> =
+                    narrow.iter().filter(|l| l.x1 <= mid).map(|l| l.y).collect();
+                let right_ys: Vec<f64> =
+                    narrow.iter().filter(|l| l.x0 >= mid).map(|l| l.y).collect();
+                if left_ys.len() >= 2 && right_ys.len() >= 2 {
+                    let l_min = left_ys.iter().copied().fold(f64::INFINITY, f64::min);
+                    let l_max = left_ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let r_min = right_ys.iter().copied().fold(f64::INFINITY, f64::min);
+                    let r_max = right_ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    if l_min.max(r_min) <= l_max.min(r_max) + 12.0 {
+                        let gap = x0 - max_end;
+                        if best_gutter.is_none_or(|(_, g)| gap > g) {
+                            best_gutter = Some((mid, gap));
+                        }
+                    }
+                }
+            }
+        }
+        max_end = max_end.max(x1);
+    }
+    best_gutter.map(|(mid, _)| mid)
+}
+
+fn sort_lines_reading_order(lines: &mut Vec<RawLine>, media: MediaBoxGeo) {
+    let mut horiz = Vec::new();
+    let mut rotated: BTreeMap<i64, Vec<RawLine>> = BTreeMap::new();
+    for l in lines.drain(..) {
+        if l.angle.abs() <= 0.1 {
+            horiz.push(l);
+        } else {
+            let bucket = (l.angle / 0.2).round() as i64;
+            rotated.entry(bucket).or_default().push(l);
+        }
+    }
+
+    if let Some(gutter) = find_two_column_gutter(&horiz, media) {
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        let mut spans = Vec::new();
+        for l in horiz {
+            if l.x1 <= gutter {
+                left.push(l);
+            } else if l.x0 >= gutter {
+                right.push(l);
+            } else {
+                spans.push(l);
+            }
+        }
+        let col_top = left
+            .iter()
+            .chain(&right)
+            .map(|l| l.y)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let col_bot = left
+            .iter()
+            .chain(&right)
+            .map(|l| l.y)
+            .fold(f64::INFINITY, f64::min);
+        let mut top_spans = Vec::new();
+        let mut mid_spans = Vec::new();
+        let mut bot_spans = Vec::new();
+        for l in spans {
+            if l.y > col_top {
+                top_spans.push(l);
+            } else if l.y < col_bot {
+                bot_spans.push(l);
+            } else {
+                mid_spans.push(l);
+            }
+        }
+        sort_top_down(&mut top_spans);
+        sort_top_down(&mut left);
+        sort_top_down(&mut right);
+        sort_top_down(&mut mid_spans);
+        sort_top_down(&mut bot_spans);
+        lines.extend(top_spans);
+        lines.extend(left);
+        lines.extend(right);
+        lines.extend(mid_spans);
+        lines.extend(bot_spans);
+    } else {
+        sort_top_down(&mut horiz);
+        lines.extend(horiz);
+    }
+
+    for (_, mut group) in rotated {
+        sort_top_down(&mut group);
+        lines.extend(group);
+    }
+}
+
+pub(super) fn build_paragraphs(lines: Vec<RawLine>, media: MediaBoxGeo) -> Vec<Para> {
+    if lines.is_empty() {
         return Vec::new();
+    }
+    let gutter = find_two_column_gutter(&lines, media);
+    let col_key = |l: &RawLine| -> i64 {
+        if l.angle.abs() > 0.1 {
+            return 100 + (l.angle / 0.2).round() as i64;
+        }
+        if let Some(g) = gutter {
+            if l.x1 <= g {
+                return 1;
+            }
+            if l.x0 >= g {
+                return 2;
+            }
+        }
+        0
     };
+    let mut cols_by_key: BTreeMap<i64, PageCols> = BTreeMap::new();
+    for key in [0, 1, 2] {
+        let subset: Vec<&RawLine> = lines.iter().filter(|l| col_key(l) == key).collect();
+        if let Some(c) = page_cols(subset) {
+            cols_by_key.insert(key, c);
+        }
+    }
+    let fallback_cols = page_cols(&lines).unwrap();
     let mut groups: Vec<Vec<RawLine>> = Vec::new();
     for line in lines {
-        if groups
-            .last()
-            .and_then(|g| g.last())
-            .is_some_and(|p| can_continue(p, &line, cols.x1, cols.x0, Some(cols.leading)))
-        {
+        let key = col_key(&line);
+        let cols = cols_by_key.get(&key).copied().unwrap_or(fallback_cols);
+        if groups.last().and_then(|g| g.last()).is_some_and(|p| {
+            col_key(p) == key && can_continue(p, &line, cols.x1, cols.x0, Some(cols.leading))
+        }) {
             groups.last_mut().unwrap().push(line);
         } else {
             groups.push(vec![line]);

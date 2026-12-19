@@ -43,9 +43,16 @@ watch(
 );
 
 const close = () => !props.busy && emit("update:open", false);
+let pointerDownOnBackdrop = false;
+
+function onBackdropMousedown(e: MouseEvent) {
+  pointerDownOnBackdrop = e.target === el.value;
+}
 
 function onBackdropClick(e: MouseEvent) {
-  if (e.target === el.value) close();
+  const shouldClose = pointerDownOnBackdrop && e.target === el.value;
+  pointerDownOnBackdrop = false;
+  if (shouldClose) close();
 }
 
 function onKeydown(e: KeyboardEvent) {
@@ -74,6 +81,7 @@ function onKeydown(e: KeyboardEvent) {
     :class="{ 'app-drawer': variant === 'drawer' }"
     :aria-labelledby="`${id}-title`"
     @cancel.prevent="close"
+    @mousedown="onBackdropMousedown"
     @click="onBackdropClick"
     @keydown="onKeydown"
   >

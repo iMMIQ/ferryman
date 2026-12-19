@@ -68,7 +68,7 @@ impl PlainDoc {
             PlainKind::Txt => norm
                 .split('\n')
                 .map(|l| {
-                    if l.trim().is_empty() || l.trim_start().starts_with('[') {
+                    if l.trim().is_empty() || is_txt_section_header(l) {
                         Cue::pass(l)
                     } else {
                         Cue {
@@ -178,9 +178,19 @@ impl Document for PlainDoc {
     }
 }
 
+fn is_txt_section_header(line: &str) -> bool {
+    let t = line.trim();
+    t.len() >= 2
+        && t.starts_with('[')
+        && t.ends_with(']')
+        && !t[1..t.len() - 1].contains(['[', ']'])
+        && !t[1..t.len() - 1].contains(char::is_whitespace)
+}
+
 fn sanitize_timed_translation(text: &str) -> String {
     text.replace("\r\n", "\n")
         .replace('\r', "\n")
+        .replace("-->", "->")
         .lines()
         .filter(|l| !l.trim().is_empty())
         .collect::<Vec<_>>()
@@ -207,14 +217,18 @@ fn parse_timed(norm: &str) -> Vec<Cue> {
     let (mut cues, mut block) = (Vec::new(), Vec::new());
     let flush = |block: &mut Vec<&str>, cues: &mut Vec<Cue>| {
         if block.iter().any(|l| !l.trim().is_empty()) {
-            let is_vtt_note = block
+            let is_vtt_non_cue = block
                 .iter()
                 .find(|l| !l.trim().is_empty())
                 .is_some_and(|l| {
                     let t = l.trim_start();
-                    t == "NOTE" || t.starts_with("NOTE ") || t.starts_with("NOTE\t")
+                    ["NOTE", "STYLE", "REGION"].iter().any(|kw| {
+                        t == *kw
+                            || t.strip_prefix(kw)
+                                .is_some_and(|r| r.starts_with([' ', '\t']))
+                    })
                 });
-            if !is_vtt_note && let Some(t) = block.iter().position(|l| l.contains("-->")) {
+            if !is_vtt_non_cue && let Some(t) = block.iter().position(|l| l.contains("-->")) {
                 cues.push(Cue {
                     framing: block[..=t].join("\n"),
                     text: block[t + 1..].join("\n"),
@@ -269,6 +283,10 @@ fn parse_ass(norm: &str) -> Vec<Cue> {
                         break;
                     }
                 }
+                if is_ass_drawing_override(&tf[..end]) {
+                    cues.push(Cue::pass(line));
+                    continue;
+                }
                 cues.push(Cue {
                     framing: format!("Dialogue:{head}{}", &tf[..end]),
                     text: tf[end..].to_string(),
@@ -280,6 +298,28 @@ fn parse_ass(norm: &str) -> Vec<Cue> {
         cues.push(Cue::pass(line));
     }
     cues
+}
+
+fn is_ass_drawing_override(overrides: &str) -> bool {
+    let mut drawing = false;
+    let bytes = overrides.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 2 < bytes.len() && bytes[i + 1] == b'p' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 2 && (j == bytes.len() || matches!(bytes[j], b'\\' | b'}' | b' ' | b'\t')) {
+                let level = overrides[i + 2..j].parse::<u32>().unwrap_or(0);
+                drawing = level > 0;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    drawing
 }
 
 fn parse_lrc(norm: &str) -> Vec<Cue> {
@@ -400,10 +440,31 @@ mod tests {
         assert!(!out.ends_with("\n\n"));
 
         let note_vtt = PlainDoc::parse(
-            "WEBVTT\n\nNOTE ignore 00:00:01.000 --> 00:00:02.000\nstill note\n\n00:00:03.000 --> 00:00:04.000\nReal cue\n",
+            "WEBVTT\n\nNOTE ignore 00:00:01.000 --> 00:00:02.000\nstill note\n\nSTYLE\n/* a --> b */\n\n00:00:03.000 --> 00:00:04.000\nReal cue\n",
             PlainKind::Vtt,
         );
         assert_eq!(note_vtt.segments().len(), 1);
         assert_eq!(note_vtt.segments()[0].text, "Real cue");
+        let vtt_arrow = note_vtt.render(
+            &HashMap::from([(note_vtt.segments()[0].id, "A --> B".into())]),
+            OutputMode::Replace,
+        );
+        assert!(vtt_arrow.contains("A -> B"));
+
+        // .txt translates bracketed citations/speakers while keeping standalone [header].
+        let txt_br = PlainDoc::parse(
+            "[header]\n[1] Citation text\n[Alice]: Hello\n",
+            PlainKind::Txt,
+        );
+        let txt_texts: Vec<_> = txt_br.segments().into_iter().map(|s| s.text).collect();
+        assert_eq!(txt_texts, vec!["[1] Citation text", "[Alice]: Hello"]);
+
+        // ASS vector drawing commands ({\p1}) are passed through untranslated.
+        let ass_draw = PlainDoc::parse(
+            "[Events]\nFormat: Start, Text\nDialogue: 0:00:01,{\\p1}m 0 0 l 100 0\nDialogue: 0:00:02,{\\an5}Hello\n",
+            PlainKind::Ass,
+        );
+        assert_eq!(ass_draw.segments().len(), 1);
+        assert_eq!(ass_draw.segments()[0].text, "Hello");
     }
 }

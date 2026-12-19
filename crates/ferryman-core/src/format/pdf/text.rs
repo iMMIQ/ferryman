@@ -142,7 +142,12 @@ impl Fonts {
             .map(|r| PathBuf::from(r).join(name))
             .find(|p| p.is_file())
             {
-                fonts.push(PdfFont::load(&p)?);
+                match PdfFont::load(&p) {
+                    Ok(font) => fonts.push(font),
+                    Err(err) => {
+                        tracing::warn!(path = %p.display(), %err, "skipping unreadable system fallback PDF font");
+                    }
+                }
             }
         }
         Ok(Self { fonts })

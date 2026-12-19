@@ -125,6 +125,9 @@ pub(crate) fn apply_edits(source: &str, mut edits: Vec<(Range<usize>, String)>) 
     let mut out = String::with_capacity(source.len());
     let mut cursor = 0;
     for (range, replacement) in edits {
+        if range.start < cursor || range.end < range.start || range.end > source.len() {
+            continue;
+        }
         out.push_str(&source[cursor..range.start]);
         out.push_str(&replacement);
         cursor = range.end;
@@ -156,11 +159,14 @@ pub(crate) fn distribute_graphemes<'a>(translation: &'a str, weights: &[usize]) 
         .collect()
 }
 
-/// Escape text for XML/HTML element content and strip XML 1.0 forbidden C0 controls.
+/// Escape text for XML/HTML element content and strip XML 1.0 forbidden controls/non-characters.
 pub(crate) fn xml_escape(s: &str) -> String {
     let clean: String = s
         .chars()
-        .filter(|&c| (c as u32) >= 0x20 || matches!(c, '\t' | '\n' | '\r'))
+        .filter(|&c| {
+            let cp = c as u32;
+            (cp >= 0x20 || matches!(c, '\t' | '\n' | '\r')) && !matches!(cp, 0xFFFE | 0xFFFF)
+        })
         .collect();
     html_escape::encode_text(&clean).into_owned()
 }
@@ -195,6 +201,13 @@ mod tests {
             distribute_graphemes("你好世界", &[1, 1]),
             vec!["你好", "世界"]
         );
-        assert_eq!(xml_escape("a<b&c>\u{0000}\n"), "a&lt;b&amp;c&gt;\n");
+        assert_eq!(
+            xml_escape("a<b&c>\u{0000}\u{FFFE}\u{FFFF}\n"),
+            "a&lt;b&amp;c&gt;\n"
+        );
+        assert_eq!(
+            apply_edits("abcdef", vec![(1..5, "X".into()), (2..4, "Y".into())]),
+            "aXf"
+        );
     }
 }

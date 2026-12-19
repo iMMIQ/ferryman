@@ -101,11 +101,13 @@ const setInert = (v: boolean) => (el: Element) => {
 
 // Dynamic document title reflecting active job progress
 let hadActive = false;
+let titleDone = false;
 watch(
   () => [jobs.state.activeJobs, locale.value] as const,
   ([active]) => {
     if (active.length > 0) {
       hadActive = true;
+      titleDone = false;
       const running = active.find((j) => j.total > 0);
       if (running) {
         const pct = Math.min(
@@ -118,9 +120,13 @@ watch(
       }
     } else if (hadActive && document.hidden) {
       hadActive = false;
+      titleDone = true;
+      document.title = t("jobs.titleDone");
+    } else if (titleDone && document.hidden) {
       document.title = t("jobs.titleDone");
     } else {
       hadActive = false;
+      titleDone = false;
       document.title = "Ferryman";
     }
   },
@@ -134,6 +140,7 @@ function onHashChange() {
 
 function onVisibilityChange() {
   if (!document.hidden && !jobs.state.active) {
+    titleDone = false;
     document.title = "Ferryman";
   }
 }

@@ -178,32 +178,33 @@ async fn run_one_file(engine: &Engine, ctx: &BatchCtx, input: PathBuf) {
             .clone()
             .unwrap_or_else(|| suffixed_output_path(&input, ctx.opts.mode))
     };
-    let use_atomic = ctx.opts.in_place || same_file_path(&input, &out_path);
     let mode = ctx.opts.mode;
     let write_res = tokio::task::spawn_blocking(move || -> Result<()> {
-        let target = if use_atomic {
-            let mut n = out_path.file_name().unwrap_or_default().to_os_string();
-            n.push(".ferryman-tmp");
-            out_path.with_file_name(n)
-        } else {
-            out_path.clone()
-        };
-        if let Err(e) = doc
-            .write(&pairs, &target, mode)
-            .with_context(|| format!("write {}", target.display()))
+        let parent = out_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".ferryman-tmp-");
+        #[cfg(unix)]
         {
-            if use_atomic {
-                let _ = std::fs::remove_file(&target);
-            }
-            return Err(e);
+            use std::os::unix::fs::PermissionsExt;
+            let perms = std::fs::metadata(&out_path)
+                .ok()
+                .map(|m| m.permissions())
+                .unwrap_or_else(|| std::fs::Permissions::from_mode(0o666));
+            builder.permissions(perms);
         }
-        if use_atomic
-            && let Err(e) = std::fs::rename(&target, &out_path)
-                .with_context(|| format!("rename into place {}", out_path.display()))
-        {
-            let _ = std::fs::remove_file(&target);
-            return Err(e);
-        }
+        let tmp = builder
+            .tempfile_in(parent)
+            .with_context(|| format!("create temporary output in {}", parent.display()))?;
+        let (file, tmp_path) = tmp.into_parts();
+        drop(file);
+        doc.write(&pairs, tmp_path.as_ref(), mode)
+            .with_context(|| format!("write {}", out_path.display()))?;
+        tmp_path
+            .persist(&out_path)
+            .with_context(|| format!("rename into place {}", out_path.display()))?;
         Ok(())
     })
     .await;
@@ -330,16 +331,6 @@ fn build_units(
         }
     }
     units
-}
-
-fn same_file_path(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
 }
 
 pub fn collect_inputs(root: &Path) -> Result<Vec<PathBuf>> {

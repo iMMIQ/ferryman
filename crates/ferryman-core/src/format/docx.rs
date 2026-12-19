@@ -12,11 +12,15 @@ use unicode_segmentation::UnicodeSegmentation;
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 
-struct Par {
-    range: Range<usize>,
+struct ParChunk {
     text: String,
     runs: Vec<TextRun>,
     controls: Vec<Range<usize>>,
+}
+
+struct Par {
+    range: Range<usize>,
+    chunks: Vec<ParChunk>,
 }
 
 struct TextRun {
@@ -26,84 +30,201 @@ struct TextRun {
     weight: usize,
 }
 
-pub struct DocxDoc {
+struct DocxPart {
+    entry_idx: usize,
     xml: String,
     paragraphs: Vec<Par>,
-    seg_index: Vec<usize>,
+}
+
+pub struct DocxDoc {
+    parts: Vec<DocxPart>,
+    seg_index: Vec<(usize, usize, usize)>,
     zip: ZipDoc,
-    doc_idx: usize,
+}
+
+fn resolve_docx_parts(zip: &ZipDoc) -> Result<Vec<usize>> {
+    let mut part_paths = Vec::new();
+    let main_path = zip
+        .read_text("_rels/.rels")
+        .ok()
+        .and_then(|rels_xml| {
+            let doc = roxmltree::Document::parse(&rels_xml).ok()?;
+            doc.descendants()
+                .find(|n| {
+                    n.is_element()
+                        && n.tag_name().name() == "Relationship"
+                        && n.attribute("Type")
+                            .is_some_and(|t| t.ends_with("/officeDocument"))
+                })
+                .and_then(|n| n.attribute("Target"))
+                .map(|t| normalize_zip_rel("", t))
+        })
+        .unwrap_or_else(|| "word/document.xml".to_string());
+
+    let main_idx = zip
+        .find(&main_path)
+        .or_else(|| zip.find("word/document.xml"))
+        .ok_or_else(|| anyhow!("docx has no main document part ({main_path})"))?;
+    part_paths.push(zip.entries[main_idx].name.clone());
+
+    let main_name = &zip.entries[main_idx].name;
+    let (main_dir, main_file) = main_name
+        .rsplit_once('/')
+        .map_or(("", main_name.as_str()), |(d, f)| (d, f));
+    let rels_path = if main_dir.is_empty() {
+        format!("_rels/{main_file}.rels")
+    } else {
+        format!("{main_dir}/_rels/{main_file}.rels")
+    };
+    if let Ok(rels_xml) = zip.read_text(&rels_path)
+        && let Ok(doc) = roxmltree::Document::parse(&rels_xml)
+    {
+        for rel in doc
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
+        {
+            let Some(ty) = rel.attribute("Type") else {
+                continue;
+            };
+            if rel.attribute("TargetMode") == Some("External") {
+                continue;
+            }
+            if (ty.ends_with("/header")
+                || ty.ends_with("/footer")
+                || ty.ends_with("/footnotes")
+                || ty.ends_with("/endnotes"))
+                && let Some(target) = rel.attribute("Target")
+            {
+                let resolved = normalize_zip_rel(main_dir, target);
+                if !part_paths.contains(&resolved) {
+                    part_paths.push(resolved);
+                }
+            }
+        }
+    }
+
+    let mut indices = Vec::with_capacity(part_paths.len());
+    for p in part_paths {
+        if let Some(idx) = zip.find(&p)
+            && !indices.contains(&idx)
+        {
+            indices.push(idx);
+        }
+    }
+    Ok(indices)
+}
+
+fn normalize_zip_rel(base_dir: &str, target: &str) -> String {
+    let target = target.replace('\\', "/");
+    let mut parts = Vec::new();
+    let iter: Box<dyn Iterator<Item = &str>> = if let Some(abs) = target.strip_prefix('/') {
+        Box::new(abs.split('/'))
+    } else {
+        Box::new(base_dir.split('/').chain(target.split('/')))
+    };
+    for seg in iter {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
 }
 
 impl DocxDoc {
     pub fn open(path: &Path) -> Result<Self> {
         let zip = ZipDoc::load(path)?;
-        let doc_idx = zip
-            .find("word/document.xml")
-            .ok_or_else(|| anyhow!("docx has no word/document.xml"))?;
-        let xml = String::from_utf8_lossy(&zip.entries[doc_idx].data).into_owned();
-        let (paragraphs, seg_index) = parse_paragraphs(&xml)?;
+        let part_indices = resolve_docx_parts(&zip)?;
+        let mut parts = Vec::with_capacity(part_indices.len());
+        let mut seg_index = Vec::new();
+        for entry_idx in part_indices {
+            let xml = String::from_utf8_lossy(&zip.entries[entry_idx].data).into_owned();
+            let paragraphs = parse_paragraphs(&xml)?;
+            let part_i = parts.len();
+            for (p_i, par) in paragraphs.iter().enumerate() {
+                for (c_i, chunk) in par.chunks.iter().enumerate() {
+                    if !chunk.text.trim().is_empty() {
+                        seg_index.push((part_i, p_i, c_i));
+                    }
+                }
+            }
+            parts.push(DocxPart {
+                entry_idx,
+                xml,
+                paragraphs,
+            });
+        }
         Ok(Self {
-            xml,
-            paragraphs,
+            parts,
             seg_index,
             zip,
-            doc_idx,
         })
     }
 }
 
-fn parse_paragraphs(xml: &str) -> Result<(Vec<Par>, Vec<usize>)> {
+fn parse_paragraphs(xml: &str) -> Result<Vec<Par>> {
     let doc = roxmltree::Document::parse(xml).context("parse document.xml")?;
     let mut paragraphs = Vec::new();
-    let mut seg_index = Vec::new();
     for node in doc
         .descendants()
         .filter(|n| n.is_element() && n.has_tag_name((W_NS, "p")))
     {
-        let (mut text, mut runs, mut controls) = (String::new(), Vec::new(), Vec::new());
+        let mut chunks = vec![ParChunk {
+            text: String::new(),
+            runs: Vec::new(),
+            controls: Vec::new(),
+        }];
         for t in node.descendants().filter(|n| n.is_element()) {
             if t.ancestors().skip(1).find(|n| n.has_tag_name((W_NS, "p"))) != Some(node) {
                 continue;
             }
-            if t.ancestors()
-                .take_while(|a| *a != node)
-                .any(|a| a.has_tag_name((W_NS, "pPr")) || a.has_tag_name((W_NS, "rPr")))
-            {
+            if t.ancestors().skip(1).take_while(|a| *a != node).any(|a| {
+                a.has_tag_name((W_NS, "pPr"))
+                    || a.has_tag_name((W_NS, "rPr"))
+                    || a.has_tag_name((W_NS, "t"))
+            }) {
                 continue;
             }
+            let cur = chunks.last_mut().unwrap();
             if t.has_tag_name((W_NS, "t")) {
                 let value: String = t
                     .children()
                     .filter(|c| c.is_text())
                     .filter_map(|c| c.text())
                     .collect();
-                text.push_str(&value);
+                cur.text.push_str(&value);
                 if !value.is_empty() {
-                    runs.push(text_run(xml, t, &value));
+                    cur.runs.push(text_run(xml, t, &value));
                 }
             } else if t.has_tag_name((W_NS, "tab")) {
-                text.push('\t');
-                controls.push(t.range());
+                cur.text.push('\t');
+                cur.controls.push(t.range());
             } else if t.has_tag_name((W_NS, "br")) || t.has_tag_name((W_NS, "cr")) {
-                text.push('\n');
                 if t.attribute((W_NS, "type"))
                     .is_none_or(|kind| kind == "textWrapping")
                 {
-                    controls.push(t.range());
+                    cur.text.push('\n');
+                    cur.controls.push(t.range());
+                } else {
+                    // Preserve page/column breaks intact and split runs into independent chunks
+                    // so Replace mode keeps text on its original page/column without duplicating breaks.
+                    chunks.push(ParChunk {
+                        text: String::new(),
+                        runs: Vec::new(),
+                        controls: Vec::new(),
+                    });
                 }
             }
         }
-        if !text.trim().is_empty() {
-            seg_index.push(paragraphs.len());
-        }
         paragraphs.push(Par {
             range: node.range(),
-            text,
-            runs,
-            controls,
+            chunks,
         });
     }
-    Ok((paragraphs, seg_index))
+    Ok(paragraphs)
 }
 
 fn text_run(xml: &str, node: roxmltree::Node<'_, '_>, value: &str) -> TextRun {
@@ -206,9 +327,9 @@ impl Document for DocxDoc {
         self.seg_index
             .iter()
             .enumerate()
-            .map(|(id, &pidx)| Segment {
+            .map(|(id, &(part_i, p_i, c_i))| Segment {
                 id,
-                text: self.paragraphs[pidx].text.clone(),
+                text: self.parts[part_i].paragraphs[p_i].chunks[c_i].text.clone(),
             })
             .collect()
     }
@@ -219,39 +340,63 @@ impl Document for DocxDoc {
         out: &Path,
         mode: OutputMode,
     ) -> Result<()> {
-        let tr_by_par: HashMap<usize, &str> = translations
-            .iter()
-            .filter_map(|(id, tr)| self.seg_index.get(*id).map(|&p| (p, tr.as_str())))
-            .collect();
-        let edits: Vec<(Range<usize>, String)> = tr_by_par
-            .iter()
-            .flat_map(|(&idx, &text)| {
-                let p = &self.paragraphs[idx];
+        let mut tr_by_part: Vec<HashMap<(usize, usize), &str>> =
+            vec![HashMap::new(); self.parts.len()];
+        for (id, tr) in translations {
+            if let Some(&(part_i, p_i, c_i)) = self.seg_index.get(*id) {
+                tr_by_part[part_i].insert((p_i, c_i), tr.as_str());
+            }
+        }
+        let mut overrides = HashMap::with_capacity(self.parts.len());
+        for (part_i, part) in self.parts.iter().enumerate() {
+            let tr_map = &tr_by_part[part_i];
+            if tr_map.is_empty() {
+                continue;
+            }
+            let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+            for (p_i, p) in part.paragraphs.iter().enumerate() {
                 match mode {
-                    OutputMode::Bilingual => vec![(
-                        p.range.end..p.range.end,
-                        format!(
-                            "<w:p xmlns:w=\"{W_NS}\"><w:pPr><w:spacing w:after=\"160\"/></w:pPr>\
-                             <w:r><w:rPr><w:color w:val=\"6A6A9A\"/><w:i/><w:sz w:val=\"21\"/></w:rPr>\
-                             {}</w:r></w:p>",
-                            bilingual_content(text)
-                        ),
-                    )],
+                    OutputMode::Bilingual => {
+                        let translated_chunks: Vec<&str> = (0..p.chunks.len())
+                            .filter_map(|c_i| tr_map.get(&(p_i, c_i)).copied())
+                            .collect();
+                        if !translated_chunks.is_empty() {
+                            let combined = translated_chunks.join("\n");
+                            edits.push((
+                                p.range.end..p.range.end,
+                                format!(
+                                    "<w:p xmlns:w=\"{W_NS}\"><w:pPr><w:spacing w:after=\"160\"/></w:pPr>\
+                                     <w:r><w:rPr><w:color w:val=\"6A6A9A\"/><w:i/><w:sz w:val=\"21\"/></w:rPr>\
+                                     {}</w:r></w:p>",
+                                    bilingual_content(&combined)
+                                ),
+                            ));
+                        }
+                    }
                     OutputMode::Replace => {
-                        let norm = text.replace("\r\n", "\n").replace('\r', "\n");
-                        let weights: Vec<usize> = p.runs.iter().map(|r| r.weight).collect();
-                        p.runs
-                            .iter()
-                            .zip(distribute_graphemes(&norm, &weights))
-                            .map(|(r, s)| (r.range.clone(), translated_run(r, s)))
-                            .chain(p.controls.iter().map(|r| (r.clone(), String::new())))
-                            .collect()
+                        for (c_i, chunk) in p.chunks.iter().enumerate() {
+                            let Some(&text) = tr_map.get(&(p_i, c_i)) else {
+                                continue;
+                            };
+                            let norm = text.replace("\r\n", "\n").replace('\r', "\n");
+                            let weights: Vec<usize> = chunk.runs.iter().map(|r| r.weight).collect();
+                            edits.extend(
+                                chunk
+                                    .runs
+                                    .iter()
+                                    .zip(distribute_graphemes(&norm, &weights))
+                                    .map(|(r, s)| (r.range.clone(), translated_run(r, s)))
+                                    .chain(
+                                        chunk.controls.iter().map(|r| (r.clone(), String::new())),
+                                    ),
+                            );
+                        }
                     }
                 }
-            })
-            .collect();
-        self.zip.entries[self.doc_idx].data = apply_edits(&self.xml, edits).into_bytes();
-        self.zip.write(out, false)
+            }
+            overrides.insert(part.entry_idx, apply_edits(&part.xml, edits).into_bytes());
+        }
+        self.zip.write_with_overrides(out, false, &overrides)
     }
 }
 
@@ -318,5 +463,40 @@ mod tests {
         zw2.finish().unwrap();
         let comment_doc = DocxDoc::open(&comment_in).unwrap();
         assert_eq!(comment_doc.segments()[0].text, "Hello world");
+
+        // Nested <w:t> must not panic in Replace mode, and page breaks stay isolated.
+        let edge_in = dir.path().join("edge.docx");
+        let edge_xml = format!(
+            r#"<w:document xmlns:w="{W_NS}"><w:body><w:p><w:r><w:t>Outer<w:t>Inner</w:t></w:t></w:r></w:p><w:p><w:r><w:t>Page1</w:t><w:br w:type="page"/><w:t>Page2</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        let mut zw3 = zip::ZipWriter::new(std::fs::File::create(&edge_in).unwrap());
+        zw3.start_file("word/document.xml", SimpleFileOptions::default())
+            .unwrap();
+        zw3.write_all(edge_xml.as_bytes()).unwrap();
+        zw3.finish().unwrap();
+        let mut edge_doc = DocxDoc::open(&edge_in).unwrap();
+        let edge_segs = edge_doc.segments();
+        assert_eq!(edge_segs.len(), 3);
+        assert_eq!(edge_segs[1].text, "Page1");
+        assert_eq!(edge_segs[2].text, "Page2");
+        let edge_out = dir.path().join("edge-rep.docx");
+        edge_doc
+            .write(
+                &[
+                    (0, "外层".into()),
+                    (1, "第一页".into()),
+                    (2, "第二页".into()),
+                ],
+                &edge_out,
+                OutputMode::Replace,
+            )
+            .unwrap();
+        let edge_out_xml = ZipDoc::load(&edge_out)
+            .unwrap()
+            .read_text("word/document.xml")
+            .unwrap();
+        assert!(roxmltree::Document::parse(&edge_out_xml).is_ok());
+        assert!(edge_out_xml.contains(r#"<w:br w:type="page"/>"#));
+        assert!(edge_out_xml.contains("第一页") && edge_out_xml.contains("第二页"));
     }
 }

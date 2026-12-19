@@ -90,7 +90,8 @@ watch(
       s.loading = false;
       return;
     }
-    draft.value = props.selections.map((x) => ({ ...x }));
+    draft.value =
+      props.purpose === "source" ? props.selections.map((x) => ({ ...x })) : [];
     search.value = name.value = "";
     kind.value = "all";
     newFolder.value = false;
@@ -365,7 +366,7 @@ async function create() {
         :key="`${s.storage}:${e.path}`"
         class="folder-row row"
         :class="{
-          selected: selected(e.path),
+          selected: props.purpose === 'source' && selected(e.path),
           unsupported: e.kind === 'file' && !e.supported,
         }"
       >

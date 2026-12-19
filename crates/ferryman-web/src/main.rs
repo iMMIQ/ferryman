@@ -776,6 +776,31 @@ mod tests {
                 .api_key
                 .is_empty()
         );
+
+        // SSRF protection applies to custom model save as well as probe, and concurrency is capped.
+        for bad_url in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://metadata.google.internal./v1",
+            "http://0.0.0.0:8080/v1",
+        ] {
+            assert_eq!(
+                models::save(State(st.clone()), u(), Json(req(bad_url, None)))
+                    .await
+                    .unwrap_err()
+                    .0,
+                StatusCode::BAD_REQUEST,
+                "url={bad_url}"
+            );
+        }
+        let mut huge_conc = req("https://a.test/v1", None);
+        huge_conc.concurrency = ferryman::model_api::MAX_CONCURRENCY + 1;
+        assert_eq!(
+            models::save(State(st.clone()), u(), Json(huge_conc))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]

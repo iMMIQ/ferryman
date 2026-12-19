@@ -126,9 +126,18 @@ pub(crate) fn read_entries<R: Read + Seek>(
     }
     let mut remaining = limits.total_bytes;
     let mut entries = Vec::with_capacity(za.len());
+    let mut seen = std::collections::HashSet::with_capacity(za.len());
     for i in 0..za.len() {
         let e = za.by_index(i)?;
+        ensure!(
+            e.enclosed_name().is_some(),
+            "archive contains unsafe entry path"
+        );
         let name = e.name().context("decode archive entry name")?.into_owned();
+        ensure!(
+            seen.insert(name.clone()),
+            "archive contains duplicate entry: {name}"
+        );
         let (is_dir, method) = (e.is_dir(), e.compression());
         let cap = limits.entry_bytes.min(remaining);
         let mut data = Vec::new();
@@ -200,5 +209,18 @@ mod tests {
             .len(),
             2
         );
+
+        // Unsafe entry paths (../) are rejected on load.
+        let mut unsafe_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut unsafe_buf);
+            zw.start_file("../evil.txt", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"x").unwrap();
+            zw.finish().unwrap();
+        }
+        unsafe_buf.set_position(0);
+        let mut unsafe_za = ZipArchive::new(unsafe_buf).unwrap();
+        assert!(read_entries(&mut unsafe_za, ArchiveLimits::default()).is_err());
     }
 }

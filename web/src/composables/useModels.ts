@@ -32,7 +32,9 @@ export function useModels() {
     retryTimer = setTimeout(() => {
       retryTimer = null;
       if (!disposed && !state.connected && !document.hidden) {
-        void load();
+        void load().then((ok) => {
+          if (ok && discoveryEnabled.value) void discover();
+        });
       }
     }, 5000);
   }

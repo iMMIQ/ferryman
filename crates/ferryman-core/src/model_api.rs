@@ -11,6 +11,7 @@ pub const DEFAULT_CONTEXT_SEGMENTS: usize = 5;
 pub const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 180;
 pub const MAX_WEB_BATCH_SIZE: usize = 100;
 pub const MAX_WEB_CONTEXT_SEGMENTS: usize = 50;
+pub const MAX_CONCURRENCY: usize = 256;
 
 fn default_batch_size() -> usize {
     DEFAULT_BATCH_SIZE
@@ -118,10 +119,10 @@ impl ModelTarget {
                 "上下文至少为 512 tokens，输出上限须大于 0 且不超过上下文的一半".into(),
             ));
         }
-        if self.concurrency == 0 || self.concurrency > Semaphore::MAX_PERMITS {
-            return Err(CoreError::InvalidModelConfig(
-                "并发上限须大于 0 且不超过运行时支持范围".into(),
-            ));
+        if self.concurrency == 0 || self.concurrency > MAX_CONCURRENCY {
+            return Err(CoreError::InvalidModelConfig(format!(
+                "并发上限须在 1 到 {MAX_CONCURRENCY} 之间"
+            )));
         }
         Ok(())
     }
@@ -149,13 +150,23 @@ pub struct RequestLimits {
 
 impl RequestLimits {
     pub fn for_model(&self, target: &ModelTarget, limit: usize) -> Arc<Semaphore> {
-        assert!(limit > 0 && limit <= Semaphore::MAX_PERMITS);
+        let limit = limit.clamp(1, MAX_CONCURRENCY);
         let mut models = self.models.lock().expect("request limit registry");
         let key = (target.base_url.clone(), target.model_id.clone());
-        if let Some((cur, sem)) = models.get(&key)
-            && *cur == limit
-        {
-            return sem.clone();
+        if let Some((cur, sem)) = models.get_mut(&key) {
+            if *cur == limit {
+                return sem.clone();
+            }
+            if Arc::strong_count(sem) > 1 {
+                if limit > *cur {
+                    sem.add_permits(limit - *cur);
+                    *cur = limit;
+                } else {
+                    let removed = sem.forget_permits(*cur - limit);
+                    *cur -= removed;
+                }
+                return sem.clone();
+            }
         }
         if models.len() >= 256 {
             models.retain(|_, (_, sem)| Arc::strong_count(sem) > 1);
@@ -243,6 +254,17 @@ mod tests {
                 .validate()
                 .is_err()
         );
+        assert!(
+            ModelTarget::from_endpoint("https://api.example.com/v1", "m", MAX_CONCURRENCY + 1)
+                .validate()
+                .is_err()
+        );
+        let limits = RequestLimits::default();
+        let target = ModelTarget::from_endpoint("https://api.example.com/v1", "m", 2);
+        let s1 = limits.for_model(&target, 2);
+        let s2 = limits.for_model(&target, 4);
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert_eq!(s1.available_permits(), 4);
         assert_eq!(
             chat_url("https://api.example.com"),
             "https://api.example.com/v1/chat/completions"

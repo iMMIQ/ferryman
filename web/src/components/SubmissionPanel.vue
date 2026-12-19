@@ -151,7 +151,8 @@ const showSave = computed(
 );
 const settingsSummary = computed(() => {
   const parts: string[] = [];
-  if (s.save) parts.push(pathLabel(s.save.storage, s.save.path));
+  if (showSave.value && s.save)
+    parts.push(pathLabel(s.save.storage, s.save.path));
   if (s.batch !== 25 || s.context !== 5)
     parts.push(
       t("create.summaryBatch", { batch: s.batch, context: s.context }),
@@ -226,9 +227,9 @@ watch(
   { flush: "sync" },
 );
 watch(
-  () => props.models.models.value,
-  (list) => {
-    if (locked.value) return;
+  () => [props.models.loaded.value, props.models.models.value] as const,
+  ([loaded, list]) => {
+    if (!loaded || locked.value) return;
     const stillValid = list.some((m) => m.target.id === s.model_id);
     if (!s.model_id || !stillValid) {
       s.model_id = list.find((m) => m.available)?.target.id || "";
@@ -867,7 +868,9 @@ defineExpose({ chooseFile, addDroppedFiles });
                     ><strong>{{
                       s.save
                         ? pathLabel(s.save.storage, s.save.path)
-                        : t("create.downloadAfter")
+                        : s.sourceMode === "mounted"
+                          ? t("create.selectSaveDir")
+                          : t("create.downloadAfter")
                     }}</strong></span
                   >
                   <AppIcon name="chevron-right" :size="16" />

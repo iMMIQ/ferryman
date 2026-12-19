@@ -72,7 +72,7 @@ impl PdfDoc {
         let mut pages: Vec<_> = collector
             .pages
             .into_iter()
-            .map(|(m, ls)| (m, build_paragraphs(ls)))
+            .map(|(m, ls)| (m, build_paragraphs(ls, m)))
             .collect();
         merge_across_pages(&mut pages);
         let (mut page_data, mut seg_index) = (Vec::with_capacity(pages.len()), Vec::new());
@@ -153,21 +153,63 @@ impl Document for PdfDoc {
         }
 
         let mut layouts = HashMap::new();
+        let mut box_bounds: HashMap<(usize, usize), (f64, f64)> = HashMap::new();
         for (&(pi, xi), &tr) in &tr_by_para {
             let (pg, para) = (&self.pages[pi], &self.pages[pi].paras[xi]);
+            let angle = para.lines[0].angle;
+            let right_limit = if angle.abs() > 0.1 {
+                para.x1
+            } else {
+                let neighbor_right = pg
+                    .paras
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, n)| {
+                        j != xi
+                            && (n.lines[0].angle - angle).abs() <= 0.1
+                            && n.x0 > para.x1 - para.size * 0.5
+                            && n.top > para.bot
+                            && n.bot < para.top
+                    })
+                    .map(|(_, n)| n.x0)
+                    .fold(f64::INFINITY, f64::min);
+                if neighbor_right.is_finite() {
+                    (neighbor_right - para.size * 0.5).max(para.x1)
+                } else if mode == OutputMode::Replace {
+                    para.x1.max(pg.cols.x1)
+                } else {
+                    pg.cols.x1.max(para.x1)
+                }
+            };
+            let wrap_w = (right_limit - para.x0).max(para.size * 4.0);
             let bot = if mode == OutputMode::Replace {
                 para.bot
             } else {
-                pg.paras.get(xi + 1).map_or(pg.media.1 + 22.0, |n| n.top)
+                let next_below = pg
+                    .paras
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, n)| {
+                        j != xi
+                            && (n.lines[0].angle - angle).abs() <= 0.1
+                            && n.top < para.top - para.size * 0.3
+                            && n.x0 < para.x0 + wrap_w
+                            && n.x1 > para.x0
+                    })
+                    .map(|(_, n)| n.top)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                if next_below.is_finite() {
+                    next_below
+                } else {
+                    pg.media.1 + 22.0
+                }
             };
+            let avail_h = (para.top - bot).max(para.size * 0.8);
+            box_bounds.insert((pi, xi), (wrap_w, avail_h));
             layouts.insert(
                 (pi, xi),
-                self.fonts.layout(
-                    tr,
-                    (pg.cols.x1 - para.x0).max(para.size * 4.0),
-                    (para.top - bot).max(para.size * 0.8),
-                    para.size * TR_SIZE_RATIO,
-                )?,
+                self.fonts
+                    .layout(tr, wrap_w, avail_h, para.size * TR_SIZE_RATIO)?,
             );
         }
 
@@ -196,16 +238,29 @@ impl Document for PdfDoc {
                 let Some(layout) = layouts.get(&(i, xi)) else {
                     continue;
                 };
+                let (wrap_w, avail_h) = box_bounds
+                    .get(&(i, xi))
+                    .copied()
+                    .unwrap_or((para.x1 - para.x0, para.top - para.bot));
                 let angle = para.lines[0].angle;
                 if mode == OutputMode::Replace {
+                    let max_line_w = layout
+                        .lines
+                        .iter()
+                        .map(|l| l.width * layout.size)
+                        .fold(0.0_f64, f64::max);
+                    let mask_w = (para.x1 - para.x0).max(max_line_w).min(wrap_w) + 2.0;
                     let (rx, ry) = rot(angle, para.x0 - 1.0, para.top + 1.0);
                     let (kx, ky) = ((rx - llx) as f32, (ury - ry) as f32);
-                    if let Some(rect) = Rect::from_xywh(
-                        kx,
-                        ky,
-                        (para.x1 - para.x0 + 2.0).max(0.5) as f32,
-                        (para.top - para.bot + 2.0).max(0.5) as f32,
-                    ) {
+                    if kx.is_finite()
+                        && ky.is_finite()
+                        && let Some(rect) = Rect::from_xywh(
+                            kx,
+                            ky,
+                            mask_w.max(0.5) as f32,
+                            (para.top - para.bot + 2.0).max(0.5) as f32,
+                        )
+                    {
                         let mut pb = PathBuilder::new();
                         pb.push_rect(rect);
                         if let Some(path) = pb.finish() {
@@ -221,7 +276,13 @@ impl Document for PdfDoc {
                     }
                 }
                 let (mut rx, mut ry) = rot(angle, para.x0, para.top - layout.size * ASCENT);
-                for line in &layout.lines {
+                for (li, line) in layout.lines.iter().enumerate() {
+                    if li > 0
+                        && (li as f64 + 1.0) * layout.size * TR_LEADING
+                            > avail_h + layout.size * 0.5
+                    {
+                        break;
+                    }
                     draw_line(
                         &mut surface,
                         &self.fonts,
@@ -306,11 +367,16 @@ impl Document for PdfDoc {
                             .as_dict_mut()?
                             .set("Contents", Object::Reference(cid));
                     }
-                    let rotate = doc
-                        .get_dictionary(orig)
-                        .ok()
+                    let orig_dict = doc.get_dictionary(orig).ok();
+                    let rotate = orig_dict
                         .and_then(|d| inherited(&doc, d, b"Rotate").cloned())
                         .and_then(|o| o.as_i64().ok());
+                    let crop_box = orig_dict
+                        .and_then(|d| inherited(&doc, d, b"CropBox").cloned())
+                        .and_then(|o| doc.dereference(&o).ok().map(|(_, v)| v.clone()));
+                    let user_unit = orig_dict
+                        .and_then(|d| d.get(b"UserUnit").ok().cloned())
+                        .and_then(|o| doc.dereference(&o).ok().map(|(_, v)| v.clone()));
                     let dict = doc.get_object_mut(kid)?.as_dict_mut()?;
                     dict.set(
                         "MediaBox",
@@ -321,14 +387,28 @@ impl Document for PdfDoc {
                             Object::Real(ury as f32),
                         ],
                     );
+                    if let Some(cb) = crop_box {
+                        dict.set("CropBox", cb);
+                    }
+                    if let Some(uu) = user_unit {
+                        dict.set("UserUnit", uu);
+                    }
                     if let Some(r) = rotate {
                         dict.set("Rotate", r);
                     }
                     insert_after.insert(orig, kid);
                 }
                 let root = doc.catalog()?.get(b"Pages")?.as_reference()?;
-                let mut visited = HashSet::new();
-                splice_pages(&mut doc, root, &insert_after, &mut visited)?;
+                let mut ancestors = HashSet::new();
+                let mut total_nodes = 0usize;
+                splice_pages(
+                    &mut doc,
+                    root,
+                    &insert_after,
+                    &mut ancestors,
+                    0,
+                    &mut total_nodes,
+                )?;
             } else {
                 for (idx, (&pi, &kid)) in rendered.iter().zip(&kpages).enumerate() {
                     let orig = orig_pages[pi];
@@ -442,10 +522,17 @@ fn splice_pages(
     doc: &mut lopdf::Document,
     node_id: ObjectId,
     after: &HashMap<ObjectId, ObjectId>,
-    visited: &mut HashSet<ObjectId>,
+    ancestors: &mut HashSet<ObjectId>,
+    depth: usize,
+    total_nodes: &mut usize,
 ) -> Result<usize> {
-    ensure!(visited.insert(node_id), "PDF page tree contains a cycle");
-    ensure!(visited.len() <= 256, "PDF page tree exceeds maximum depth");
+    ensure!(depth <= 256, "PDF page tree exceeds maximum depth");
+    ensure!(ancestors.insert(node_id), "PDF page tree contains a cycle");
+    *total_nodes += 1;
+    ensure!(
+        *total_nodes <= 200_000,
+        "PDF page tree exceeds maximum node count"
+    );
     let kids_obj = doc.get_dictionary(node_id)?.get(b"Kids")?;
     let kids = doc.dereference(kids_obj)?.1.as_array()?.clone();
     let (mut new_kids, mut count) = (Vec::with_capacity(kids.len()), 0usize);
@@ -459,7 +546,7 @@ fn splice_pages(
             == Some(b"Pages");
         new_kids.push(kid);
         if is_pages {
-            count += splice_pages(doc, id, after, visited)?;
+            count += splice_pages(doc, id, after, ancestors, depth + 1, total_nodes)?;
         } else {
             count += 1;
             if let Some(&new_id) = after.get(&id) {
@@ -471,6 +558,7 @@ fn splice_pages(
             }
         }
     }
+    ancestors.remove(&node_id);
     let node = doc.get_object_mut(node_id)?.as_dict_mut()?;
     node.set("Kids", Object::Array(new_kids));
     node.set("Count", count as i64);
@@ -836,5 +924,101 @@ mod tests {
             .as_array()
             .unwrap();
         assert!(!w.is_empty());
+    }
+
+    #[test]
+    fn splice_pages_handles_over_256_pages_nodes_at_shallow_depth() {
+        use lopdf::dictionary;
+        let mut doc = lopdf::Document::with_version("1.7");
+        let root = doc.new_object_id();
+        let mut group_ids = Vec::new();
+        for _ in 0..260 {
+            let group = doc.new_object_id();
+            let page = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => Object::Reference(group),
+            });
+            doc.objects.insert(
+                group,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Parent" => Object::Reference(root),
+                    "Kids" => vec![Object::Reference(page)],
+                    "Count" => 1,
+                }),
+            );
+            group_ids.push(Object::Reference(group));
+        }
+        doc.objects.insert(
+            root,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => group_ids,
+                "Count" => 260,
+            }),
+        );
+        let mut ancestors = HashSet::new();
+        let mut total_nodes = 0usize;
+        let count = splice_pages(
+            &mut doc,
+            root,
+            &HashMap::new(),
+            &mut ancestors,
+            0,
+            &mut total_nodes,
+        )
+        .unwrap();
+        assert_eq!(count, 260);
+    }
+
+    #[test]
+    fn bilingual_copies_crop_box_and_two_column_preserves_column_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("twocol.pdf");
+        let raw = make_pdf(&[(
+            600.0,
+            800.0,
+            &[
+                (40.0, 100.0, 11.0, "Left column first line"),
+                (40.0, 120.0, 11.0, "Left column second line"),
+                (330.0, 100.0, 11.0, "Right column first line"),
+                (330.0, 120.0, 11.0, "Right column second line"),
+            ],
+        )]);
+        let mut doc = lopdf::Document::load_mem(&raw).unwrap();
+        let p0 = *doc.get_pages().values().next().unwrap();
+        doc.get_object_mut(p0).unwrap().as_dict_mut().unwrap().set(
+            "CropBox",
+            vec![10.into(), 10.into(), 590.into(), 790.into()],
+        );
+        doc.save(&src).unwrap();
+
+        let mut pdf = PdfDoc::open(&src).unwrap();
+        let segs: Vec<String> = pdf.segments().into_iter().map(|s| s.text).collect();
+        let left_pos = segs
+            .iter()
+            .position(|s| s.contains("Left column second line"))
+            .unwrap();
+        let right_pos = segs
+            .iter()
+            .position(|s| s.contains("Right column first line"))
+            .unwrap();
+        assert!(left_pos < right_pos, "segs={segs:?}");
+
+        let out = dir.path().join("twocol-bi.pdf");
+        let trs: Vec<(SegmentId, String)> = (0..segs.len())
+            .map(|i| (i, format!("译文段落 {i}")))
+            .collect();
+        pdf.write(&trs, &out, OutputMode::Bilingual).unwrap();
+        let out_doc = lopdf::Document::load_mem(&fs::read(&out).unwrap()).unwrap();
+        let pages: Vec<ObjectId> = out_doc.get_pages().into_values().collect();
+        assert_eq!(pages.len(), 2);
+        assert!(
+            out_doc
+                .get_dictionary(pages[1])
+                .unwrap()
+                .get(b"CropBox")
+                .is_ok()
+        );
     }
 }

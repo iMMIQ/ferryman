@@ -12,6 +12,7 @@ use tokio::sync::Semaphore;
 pub(crate) const TRANSLATION_CACHE_VERSION: &str = "v3-index-orinfer";
 const MAX_ATTEMPTS: u32 = 4;
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const MAX_API_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const GENERIC_SYSTEM_PROMPT: &str = "You are a professional translator. Follow the user's \
     translation instructions, preserve the requested output structure, and output only the \
     requested translation.";
@@ -117,7 +118,7 @@ impl ChatClient<'_> {
         if let Some(k) = self.api_key.filter(|k| !k.is_empty()) {
             req = req.bearer_auth(k);
         }
-        let resp = match req.send().await {
+        let mut resp = match req.send().await {
             Ok(r) => r,
             Err(e) => return ChatAttempt::Retry(format!("request: {e}"), None),
         };
@@ -127,14 +128,24 @@ impl ChatClient<'_> {
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| parse_retry_after(v, SystemTime::now()));
-        let text = match resp.text().await {
-            Ok(t) => t,
+        let mut bytes = Vec::new();
+        while let Some(chunk) = match resp.chunk().await {
+            Ok(c) => c,
             Err(e) => return ChatAttempt::Retry(format!("read response: {e}"), None),
-        };
+        } {
+            if bytes.len().saturating_add(chunk.len()) > MAX_API_RESPONSE_BYTES {
+                return ChatAttempt::Fatal(
+                    format!("model response exceeds {MAX_API_RESPONSE_BYTES} bytes"),
+                    false,
+                );
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         if !status.is_success() {
             let err = format!("HTTP {status}: {}", truncate(&text, 300));
             return if status.is_client_error() && !is_transient_status(status) {
-                ChatAttempt::Fatal(err.clone(), is_context_overflow(&err))
+                ChatAttempt::Fatal(err, is_context_overflow(&text))
             } else {
                 ChatAttempt::Retry(err, retry_after)
             };
@@ -226,6 +237,27 @@ pub(crate) async fn translate_batch_using(
     context: &[&str],
     target: &str,
 ) -> Vec<Option<String>> {
+    if cues.iter().any(|c| contains_cue_tag(c)) {
+        let mut out = vec![None; cues.len()];
+        let mut clean_indices = Vec::with_capacity(cues.len());
+        let mut clean_cues = Vec::with_capacity(cues.len());
+        for (i, &cue) in cues.iter().enumerate() {
+            if contains_cue_tag(cue) {
+                out[i] = translate_using(client, cue, target).await.ok();
+            } else {
+                clean_indices.push(i);
+                clean_cues.push(cue);
+            }
+        }
+        if !clean_cues.is_empty() {
+            let batch_res =
+                Box::pin(translate_batch_using(client, &clean_cues, context, target)).await;
+            for (idx, tr) in clean_indices.into_iter().zip(batch_res) {
+                out[idx] = tr;
+            }
+        }
+        return out;
+    }
     let prompt = client.batch_prompt(cues, context, target);
     let (mut best, mut best_n, mut last_err, mut retry_after, mut overflow, mut fatal, mut got_ok) = (
         vec![None; cues.len()],
@@ -243,6 +275,7 @@ pub(crate) async fn translate_batch_using(
         match client.post(&prompt).await {
             ChatAttempt::Ok(c) => {
                 got_ok = true;
+                retry_after = None;
                 let parsed = parse_tagged(&c, cues.len());
                 for (slot, item) in best.iter_mut().zip(parsed) {
                     if slot.is_none() && item.is_some() {
@@ -403,7 +436,32 @@ fn sanitize_for_model(s: &str) -> String {
     out
 }
 
-fn find_next_cue_open(content: &str, current: u32, count: usize) -> Option<usize> {
+fn contains_cue_tag(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            if j < bytes.len() && bytes[j] == b'/' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'c' {
+                j += 1;
+                let dstart = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > dstart && j < bytes.len() && bytes[j] == b'>' {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn find_next_cue_open(content: &str, count: usize) -> Option<usize> {
     let mut offset = 0;
     while let Some(rel) = content[offset..].find("<c") {
         let pos = offset + rel;
@@ -414,7 +472,6 @@ fn find_next_cue_open(content: &str, current: u32, count: usize) -> Option<usize
         if dend > 0
             && after[dend..].starts_with('>')
             && let Ok(m) = after[..dend].parse::<u32>()
-            && m != current
             && m >= 1
             && m as usize <= count
         {
@@ -441,7 +498,7 @@ pub(crate) fn parse_tagged(resp: &str, count: usize) -> Vec<Option<String>> {
             continue;
         };
         let close = format!("</c{n}>");
-        let bound = find_next_cue_open(content, n, count).unwrap_or(content.len());
+        let bound = find_next_cue_open(content, count).unwrap_or(content.len());
         match content[..bound].rfind(&close) {
             Some(end) => {
                 let text = content[..end].trim();
@@ -472,6 +529,12 @@ mod tests {
             parse_tagged("<c1>example </c1> tag</c1>\n<c2>second</c2>", 2),
             vec![Some("example </c1> tag".into()), Some("second".into())]
         );
+        assert_eq!(
+            parse_tagged("<c1>Hello</c1>\n<c1>你好</c1>\n<c2>世界</c2>", 2),
+            vec![Some("Hello".into()), Some("世界".into())]
+        );
+        assert!(contains_cue_tag("Use <c2> tag") && contains_cue_tag("evil </c1>"));
+        assert!(!contains_cue_tag("plain <code> text"));
         assert_eq!(
             split_at_language_boundary("First sentence. Second sentence.").unwrap(),
             ("First sentence. ".into(), "Second sentence.".into())
@@ -563,6 +626,60 @@ mod tests {
         assert_eq!(
             translate_batch_using(&cc, &["one", "two"], &[], "zh").await,
             vec![Some("T:one".into()), Some("T:two".into())]
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn verbose_overflow_error_over_300_bytes_still_splits() {
+        use axum::{Json, Router, routing::post};
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let prompt = body["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap();
+                if prompt.len() > 220 && !prompt.contains("<c1>") {
+                    let pad = "x".repeat(350);
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        format!("{{\"meta\":\"{pad}\",\"error\":\"context_length_exceeded\"}}"),
+                    );
+                }
+                let reply = if let Some(rest) = prompt.split("<c1>").nth(1) {
+                    format!("<c1>T:{}</c1>", rest.split("</c1>").next().unwrap())
+                } else {
+                    format!("T:{}", prompt.lines().last().unwrap())
+                };
+                (
+                    StatusCode::OK,
+                    json!({"choices":[{"message":{"content":reply},"finish_reason":"stop"}]})
+                        .to_string(),
+                )
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        let srv = tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        crate::engine::ensure_tls_provider();
+        let http = reqwest::Client::new();
+        let target = ModelTarget::from_endpoint(&url, "m", 1);
+        let cc = ChatClient {
+            client: &http,
+            target: &target,
+            api_key: None,
+            limit: None,
+        };
+        assert!(
+            translate_using(&cc, &"Hello world sentence. ".repeat(10), "zh")
+                .await
+                .unwrap()
+                .contains("T:")
+        );
+        // Cues containing <cN> delimiters are isolated instead of corrupting sibling cues.
+        assert_eq!(
+            translate_batch_using(&cc, &["Use <c2> tag", "second"], &[], "zh").await,
+            vec![Some("T:Use <c2> tag".into()), Some("T:second".into())]
         );
         srv.abort();
     }

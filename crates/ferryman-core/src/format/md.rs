@@ -39,7 +39,8 @@ impl MdDoc {
         let body = &source[bom_len..];
         let first = body.lines().next().unwrap_or("").trim();
         let offset = if matches!(first, "---" | "+++") {
-            let sep = if first == "---" { ':' } else { '=' };
+            let is_yaml = first == "---";
+            let sep = if is_yaml { ':' } else { '=' };
             let mut end = 0;
             let mut closed = false;
             let mut has_kv = false;
@@ -50,7 +51,7 @@ impl MdDoc {
                     continue;
                 }
                 let trimmed = line.trim();
-                if trimmed == first {
+                if trimmed == first || (is_yaml && trimmed == "...") {
                     closed = true;
                     break;
                 }
@@ -58,8 +59,18 @@ impl MdDoc {
                     valid = false;
                     break;
                 }
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let indented = line.starts_with([' ', '\t']);
                 if trimmed.contains(sep) {
                     has_kv = true;
+                } else if !indented
+                    && !(is_yaml && (trimmed == "-" || trimmed.starts_with("- ")))
+                    && !(!is_yaml && trimmed.starts_with('[') && trimmed.ends_with(']'))
+                {
+                    valid = false;
+                    break;
                 }
             }
             if closed && valid && has_kv {
@@ -76,7 +87,7 @@ impl MdDoc {
             | Options::ENABLE_FOOTNOTES;
         let (mut blocks, mut spans) = (Vec::new(), Vec::new());
         let (mut depth, mut opaque, mut block) = (0usize, 0usize, None);
-        let mut opaque_links = Vec::new();
+        let mut opaque_refs = Vec::new();
         for (event, range) in Parser::new_ext(&source[offset..], opts).into_offset_iter() {
             let range = range.start + offset..range.end + offset;
             match event {
@@ -87,13 +98,17 @@ impl MdDoc {
                             spans.len(),
                             matches!(tag, Tag::FootnoteDefinition(_)),
                         ));
+                    } else if matches!(tag, Tag::FootnoteDefinition(_))
+                        && let Some(b) = block.as_mut()
+                    {
+                        b.2 = true;
                     }
                     depth += 1;
                     match tag {
                         Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::MetadataBlock(_) => {
                             opaque += 1;
                         }
-                        Tag::Link { link_type, .. } => {
+                        Tag::Link { link_type, .. } | Tag::Image { link_type, .. } => {
                             let is_opaque = matches!(
                                 link_type,
                                 LinkType::Autolink
@@ -101,7 +116,7 @@ impl MdDoc {
                                     | LinkType::Shortcut
                                     | LinkType::Collapsed
                             );
-                            opaque_links.push(is_opaque);
+                            opaque_refs.push(is_opaque);
                             if is_opaque {
                                 opaque += 1;
                             }
@@ -114,7 +129,7 @@ impl MdDoc {
                         TagEnd::CodeBlock | TagEnd::HtmlBlock | TagEnd::MetadataBlock(_) => {
                             opaque = opaque.saturating_sub(1);
                         }
-                        TagEnd::Link if opaque_links.pop().unwrap_or(false) => {
+                        TagEnd::Link | TagEnd::Image if opaque_refs.pop().unwrap_or(false) => {
                             opaque = opaque.saturating_sub(1);
                         }
                         _ => {}
@@ -266,16 +281,39 @@ mod tests {
         assert_eq!(bom_doc.segments().len(), 1);
         assert_eq!(bom_doc.segments()[0].text, "Body.");
 
-        // Shortcut and collapsed reference links stay intact.
+        // Shortcut and collapsed reference links & images stay intact.
         let ref_doc = MdDoc::parse(
-            "See [Example] and [Other][].\n\n[Example]: https://example.com\n[Other]: https://other.test\n"
+            "See [Example], [Other][], ![Logo], and ![Diagram][].\n\n[Example]: https://example.com\n[Other]: https://other.test\n[Logo]: logo.png\n[Diagram]: diagram.png\n"
                 .into(),
         );
         let ref_segs = ref_doc.segments();
         assert!(
             ref_segs
                 .iter()
-                .all(|s| s.text != "Example" && s.text != "Other")
+                .all(|s| !matches!(s.text.as_str(), "Example" | "Other" | "Logo" | "Diagram"))
         );
+
+        // YAML frontmatter closed by `...` is protected, while prose between `---` rules is kept.
+        let dots_fm = MdDoc::parse("---\ntitle: Keep\n...\n\nVisible.\n".into());
+        assert_eq!(
+            dots_fm
+                .segments()
+                .into_iter()
+                .map(|s| s.text)
+                .collect::<Vec<_>>(),
+            vec!["Visible."]
+        );
+        let prose_hr = MdDoc::parse("---\nChapter 1: Intro\n\nBody text.\n---\n".into());
+        assert!(prose_hr.segments().iter().any(|s| s.text == "Body text."));
+
+        // Footnote inside blockquote must not duplicate [^q]: in Bilingual mode.
+        let bq_fn = MdDoc::parse("> [^q]: Quoted note.\n".into());
+        let bq_tr: HashMap<_, _> = bq_fn
+            .segments()
+            .iter()
+            .map(|s| (s.id, format!("T:{}", s.text)))
+            .collect();
+        let bq_out = bq_fn.render(&bq_tr, OutputMode::Bilingual);
+        assert_eq!(bq_out.matches("[^q]:").count(), 1);
     }
 }

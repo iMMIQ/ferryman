@@ -112,7 +112,7 @@ export function useJobs() {
     }
   }
 
-  async function fetchList() {
+  async function fetchList(rollbackCursors?: (string | null)[]) {
     const seq = ++listSeq;
     state.loading = true;
     const q = new URLSearchParams();
@@ -124,7 +124,10 @@ export function useJobs() {
     const page = await req<JobPage>("list", `/api/jobs?${q}`);
     if (seq !== listSeq) return;
     state.loading = false;
-    if (!page) return;
+    if (!page) {
+      if (rollbackCursors) state.cursors = rollbackCursors;
+      return;
+    }
     if (!page.jobs.length && state.cursors.length > 1) {
       state.cursors.pop();
       return void fetchList();
@@ -133,7 +136,10 @@ export function useJobs() {
     const terminalIds = new Set(
       page.jobs.filter((j) => terminal(j)).map((j) => j.id),
     );
-    if (terminalIds.size) {
+    if (
+      terminalIds.size &&
+      state.activeJobs.some((j) => terminalIds.has(j.id))
+    ) {
       state.activeJobs = state.activeJobs.filter((j) => !terminalIds.has(j.id));
     }
     state.jobs = mergeLive(page.jobs);
@@ -199,16 +205,34 @@ export function useJobs() {
     state.pending[id] = true;
     state.errors[id] = "";
     try {
-      await api(`/api/jobs/${id}${action === "delete" ? "" : `/${action}`}`, {
-        method: action === "delete" ? "DELETE" : "POST",
-      });
+      const res = await api<Job | null>(
+        `/api/jobs/${id}${action === "delete" ? "" : `/${action}`}`,
+        {
+          method: action === "delete" ? "DELETE" : "POST",
+        },
+      );
       if (action === "delete") {
         delete state.byId[id];
         delete state.startedAt[id];
         toast.info(t("jobs.toastDeleted"));
       } else if (action === "retry") {
+        if (res && typeof res === "object" && "id" in res) {
+          state.byId[id] = res;
+          delete state.startedAt[id];
+          state.activeJobs = [
+            res,
+            ...state.activeJobs.filter((x) => x.id !== res.id),
+          ];
+          const i = state.jobs.findIndex((x) => x.id === res.id);
+          if (i >= 0) state.jobs[i] = res;
+        } else {
+          delete state.byId[id];
+        }
         toast.info(t("jobs.toastRetried"));
       } else if (action === "cancel") {
+        if (res && typeof res === "object" && "id" in res) {
+          state.byId[id] = res;
+        }
         toast.info(t("jobs.toastCancelled"));
       }
       await refresh();
@@ -333,14 +357,16 @@ export function useJobs() {
     },
     next: () => {
       if (state.next && !state.loading) {
+        const prev = [...state.cursors];
         state.cursors.push(state.next);
-        void fetchList();
+        void fetchList(prev);
       }
     },
     previousPage: () => {
       if (state.cursors.length > 1 && !state.loading) {
+        const prev = [...state.cursors];
         state.cursors.pop();
-        void fetchList();
+        void fetchList(prev);
       }
     },
     act,

@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Core document parsing, batching and translation engine for Ferryman"
+publish = false
 
 [lints]
 workspace = true

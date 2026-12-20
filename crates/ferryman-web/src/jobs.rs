@@ -161,6 +161,8 @@ pub(crate) struct ActiveJobsResponse {
     jobs: Vec<JobRecord>,
 }
 
+const MAX_BATCH_COPY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 struct DirsGuard(Vec<PathBuf>);
 impl DirsGuard {
     fn commit(mut self) {
@@ -169,10 +171,34 @@ impl DirsGuard {
 }
 impl Drop for DirsGuard {
     fn drop(&mut self) {
-        for d in self.0.drain(..) {
-            let _ = std::fs::remove_dir_all(d);
+        let dirs = std::mem::take(&mut self.0);
+        if dirs.is_empty() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                for d in dirs {
+                    let _ = std::fs::remove_dir_all(d);
+                }
+            });
+        } else {
+            for d in dirs {
+                let _ = std::fs::remove_dir_all(d);
+            }
         }
     }
+}
+
+fn sanitize_upload_filename(raw: &str) -> Result<String> {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    ensure!(
+        !base.is_empty()
+            && base.len() <= 1024
+            && !matches!(base, "." | "..")
+            && !base.chars().any(char::is_control),
+        "invalid filename"
+    );
+    Ok(base.to_owned())
 }
 
 fn job_dir(s: &AppState, owner: &str, id: Uuid) -> PathBuf {
@@ -207,7 +233,7 @@ fn map_insert_err(e: InsertBatchError) -> AppError {
     }
 }
 
-async fn copy_regular_file_checked(src: &FsPath, dst: &FsPath) -> Result<()> {
+async fn copy_regular_file_checked(src: &FsPath, dst: &FsPath) -> Result<u64> {
     let sm = tokio::fs::symlink_metadata(src)
         .await
         .with_context(|| format!("stat {}", src.display()))?;
@@ -242,7 +268,7 @@ async fn copy_regular_file_checked(src: &FsPath, dst: &FsPath) -> Result<()> {
         "source file exceeds {MAX_UPLOAD_BYTES} bytes"
     );
     dst_file.flush().await?;
-    Ok(())
+    Ok(copied)
 }
 
 async fn opt_model(
@@ -361,10 +387,8 @@ pub(super) async fn create_job(
         }
         match f.name().unwrap_or_default() {
             "file" if filename.is_none() => {
-                let orig = f.file_name().unwrap_or("document").to_string();
-                if orig.len() > 1024 {
-                    return Err(AppError::bad("filename is too long"));
-                }
+                let orig = sanitize_upload_filename(f.file_name().unwrap_or("document"))
+                    .map_err(AppError::bad)?;
                 if Format::from_path(FsPath::new(&orig)).is_err() {
                     return Err(AppError::bad("unsupported document format"));
                 }
@@ -692,12 +716,18 @@ async fn directory_jobs(
             }
         };
         let src_path = path_for_api(rel);
+        let src_oversized = tokio::fs::symlink_metadata(&input)
+            .await
+            .is_ok_and(|m| m.len() > MAX_UPLOAD_BYTES);
         let reason = if Format::from_path(&input).is_err() {
             sk_un += 1;
             Some("不支持的文件格式")
         } else if is_generated_output(&input) {
             sk_gen += 1;
             Some("已生成的译文，不重复翻译")
+        } else if src_oversized {
+            sk_incompat += 1;
+            Some("源文件超过 512 MiB 上限")
         } else {
             match verify_safe_existing_parent(&save_root, &save_to).await {
                 Ok(Some(safe_parent)) => {
@@ -760,10 +790,11 @@ async fn directory_jobs(
         .into_response());
     }
 
-    let (mut guard, mut jobs, now) = (
+    let (mut guard, mut jobs, now, mut total_copied) = (
         DirsGuard(Vec::with_capacity(eligible_count)),
         Vec::with_capacity(eligible_count),
         now_epoch_seconds(),
+        0u64,
     );
     for (src, sp, sst, sroot, sto, save_p, save_s) in planned {
         let jid = Uuid::new_v4();
@@ -788,9 +819,16 @@ async fn directory_jobs(
             settings,
             now,
         );
-        copy_regular_file_checked(&src, &e.input)
+        let copied = copy_regular_file_checked(&src, &e.input)
             .await
             .map_err(AppError::bad)?;
+        total_copied = total_copied.saturating_add(copied);
+        if total_copied > MAX_BATCH_COPY_BYTES {
+            return Err(AppError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "selection total size exceeds batch limit",
+            ));
+        }
         (e.save_to, e.save_root, e.overwrite) = (Some(sto), Some(sroot), overwrite);
         (
             e.record.source_path,

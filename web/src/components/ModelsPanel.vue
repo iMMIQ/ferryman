@@ -3,7 +3,7 @@ import { reactive, ref, nextTick } from "vue";
 import type { ModelsStore } from "../composables/useModels";
 import type { ModelInfo } from "../lib/generated/ModelInfo";
 import type { PromptAdapter } from "../lib/generated/PromptAdapter";
-import { errorText } from "../lib/format";
+import { errorText, isModelAvailable } from "../lib/format";
 import { t } from "../composables/useI18n";
 import { useToast } from "../composables/useToast";
 import AppDialog from "./ui/AppDialog.vue";
@@ -247,7 +247,8 @@ const revealInvalid = (e: Event) => {
           : !store.connected.value
             ? t("status.offline")
             : t("status.modelsReady", {
-                count: store.models.value.filter((m) => m.available).length,
+                count: store.models.value.filter((m) => isModelAvailable(m))
+                  .length,
               })
       }}</span>
       <div class="row wrap">
@@ -320,9 +321,11 @@ const revealInvalid = (e: Event) => {
           </div>
           <span
             class="model-connection-state"
-            :class="{ unavailable: !m.available }"
+            :class="{ unavailable: !isModelAvailable(m) }"
             >{{
-              m.available ? t("models.available") : t("models.unavailable")
+              isModelAvailable(m)
+                ? t("models.available")
+                : t("models.unavailable")
             }}</span
           >
         </div>

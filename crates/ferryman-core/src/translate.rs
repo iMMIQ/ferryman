@@ -152,7 +152,9 @@ impl ChatClient<'_> {
             return if is_transient_status(status) {
                 ChatAttempt::Retry(err, retry_after)
             } else {
-                ChatAttempt::Fatal(err, status.is_client_error() && is_context_overflow(&text))
+                let overflow = status == StatusCode::PAYLOAD_TOO_LARGE
+                    || (status.is_client_error() && is_context_overflow(&text));
+                ChatAttempt::Fatal(err, overflow)
             };
         }
         let v: Value = match serde_json::from_str(&text) {

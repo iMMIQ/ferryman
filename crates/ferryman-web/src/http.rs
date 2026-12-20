@@ -62,26 +62,50 @@ pub(crate) struct UserIdentity {
     pub(crate) owner: String,
 }
 
+fn single_header_str<'a>(
+    h: &'a HeaderMap,
+    name: &'static str,
+) -> std::result::Result<Option<&'a str>, StatusCode> {
+    let mut iter = h.get_all(name).iter();
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+    if iter.next().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let s = first.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+    if s.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(s))
+}
+
 pub(crate) fn user_identity(
     h: &HeaderMap,
     allow_local: bool,
 ) -> std::result::Result<UserIdentity, StatusCode> {
     #[cfg(feature = "lazycat")]
-    let hdr = h
-        .get("x-hc-user-id")
-        .or_else(|| h.get("safe_uid"))
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| !v.is_empty());
+    let hdr = {
+        let hc = single_header_str(h, "x-hc-user-id")?;
+        let safe = single_header_str(h, "safe_uid")?;
+        match (hc, safe) {
+            (Some(a), Some(b)) if a != b => return Err(StatusCode::BAD_REQUEST),
+            (Some(a), _) => Some(a),
+            (None, b) => b,
+        }
+    };
     #[cfg(not(feature = "lazycat"))]
-    let hdr = h
-        .get("safe_uid")
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| !v.is_empty());
+    let hdr = single_header_str(h, "safe_uid")?;
     let uid = hdr
         .map(str::to_owned)
         .or_else(|| allow_local.then(|| "local-development-user".into()))
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    if matches!(uid.as_str(), "." | "..") || uid.contains(['/', '\\', '\0']) {
+    if uid.trim().is_empty()
+        || uid != uid.trim()
+        || uid.chars().any(char::is_control)
+        || matches!(uid.as_str(), "." | "..")
+        || uid.contains(['/', '\\', '\0'])
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
     Ok(UserIdentity {
@@ -186,13 +210,20 @@ pub(crate) async fn guard_multipart_framing(req: Request, next: Next) -> Respons
     if *req.method() != Method::POST {
         return next.run(req).await;
     }
-    let Some(boundary) = req
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(extract_multipart_boundary)
-    else {
+    let ct = match req.headers().get(header::CONTENT_TYPE) {
+        Some(v) => match v.to_str() {
+            Ok(s) => s,
+            Err(_) => {
+                return AppError::bad("invalid Content-Type header").into_response();
+            }
+        },
+        None => return next.run(req).await,
+    };
+    if !is_multipart_content_type(ct) {
         return next.run(req).await;
+    }
+    let Some(boundary) = extract_multipart_boundary(ct) else {
+        return AppError::bad("missing or invalid multipart boundary").into_response();
     };
     let (parts, body) = req.into_parts();
     let mut guard = MultipartFramingGuard::new(boundary);
@@ -209,24 +240,86 @@ pub(crate) async fn guard_multipart_framing(req: Request, next: Next) -> Respons
         .await
 }
 
+fn is_multipart_content_type(content_type: &str) -> bool {
+    let media = content_type
+        .split_once(';')
+        .map_or(content_type, |(m, _)| m)
+        .trim();
+    media.len() >= 10 && media[..10].eq_ignore_ascii_case("multipart/")
+}
+
 fn extract_multipart_boundary(content_type: &str) -> Option<String> {
-    let lower = content_type.to_ascii_lowercase();
-    if !lower.trim_start().starts_with("multipart/") {
+    if !is_multipart_content_type(content_type) {
         return None;
     }
-    for param in content_type.split(';').skip(1) {
-        let Some((k, v)) = param.split_once('=') else {
+    let bytes = content_type.as_bytes();
+    // Advance past the media type up to the first `;`.
+    let mut i = bytes.iter().position(|&b| b == b';')? + 1;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let k_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b';' {
+            i += 1;
+        }
+        let key = content_type[k_start..i].trim();
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b';' {
+            i += 1;
             continue;
-        };
-        if k.trim().eq_ignore_ascii_case("boundary") {
-            let trimmed = v.trim();
-            let unquoted = trimmed
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(trimmed);
-            if !unquoted.is_empty() && unquoted.len() <= 256 {
-                return Some(unquoted.to_owned());
+        }
+        // Skip '='
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let value = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let mut v = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    v.push(bytes[i + 1] as char);
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    closed = true;
+                    i += 1;
+                    break;
+                } else {
+                    v.push(bytes[i] as char);
+                    i += 1;
+                }
             }
+            if !closed {
+                return None;
+            }
+            while i < bytes.len() && bytes[i] != b';' {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b';' {
+                i += 1;
+            }
+            v
+        } else {
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != b';' {
+                i += 1;
+            }
+            let v = content_type[v_start..i].trim().to_owned();
+            if i < bytes.len() && bytes[i] == b';' {
+                i += 1;
+            }
+            v
+        };
+        if key.eq_ignore_ascii_case("boundary") {
+            if value.is_empty() || value.len() > 256 || value.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return None;
+            }
+            return Some(value);
         }
     }
     None
@@ -240,9 +333,63 @@ enum MpStage {
     Epilogue,
 }
 
+struct ByteFinder {
+    needle: Vec<u8>,
+    lps: Vec<usize>,
+}
+
+impl ByteFinder {
+    fn new(needle: Vec<u8>) -> Self {
+        let mut lps = vec![0usize; needle.len()];
+        let mut len = 0usize;
+        let mut i = 1usize;
+        while i < needle.len() {
+            if needle[i] == needle[len] {
+                len += 1;
+                lps[i] = len;
+                i += 1;
+            } else if len != 0 {
+                len = lps[len - 1];
+            } else {
+                lps[i] = 0;
+                i += 1;
+            }
+        }
+        Self { needle, lps }
+    }
+
+    fn len(&self) -> usize {
+        self.needle.len()
+    }
+
+    fn find(&self, haystack: &[u8]) -> Option<usize> {
+        let m = self.needle.len();
+        if m == 0 || haystack.len() < m {
+            return None;
+        }
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < haystack.len() {
+            if haystack[i] == self.needle[j] {
+                i += 1;
+                j += 1;
+                if j == m {
+                    return Some(i - m);
+                }
+            } else if j != 0 {
+                j = self.lps[j - 1];
+            } else {
+                i += 1;
+            }
+        }
+        None
+    }
+}
+
 struct MultipartFramingGuard {
-    first_marker: Vec<u8>,
-    body_marker: Vec<u8>,
+    first_marker: ByteFinder,
+    body_marker: ByteFinder,
+    crlf_crlf: ByteFinder,
     stage: MpStage,
     stage_bytes: usize,
     tail: Vec<u8>,
@@ -250,11 +397,13 @@ struct MultipartFramingGuard {
 
 impl MultipartFramingGuard {
     fn new(boundary: String) -> Self {
-        let first_marker = format!("--{boundary}").into_bytes();
-        let body_marker = format!("\n--{boundary}").into_bytes();
+        let first_marker = ByteFinder::new(format!("--{boundary}").into_bytes());
+        let body_marker = ByteFinder::new(format!("\r\n--{boundary}").into_bytes());
+        let crlf_crlf = ByteFinder::new(b"\r\n\r\n".to_vec());
         Self {
             first_marker,
             body_marker,
+            crlf_crlf,
             stage: MpStage::FindingFirst,
             stage_bytes: 0,
             tail: Vec::new(),
@@ -269,7 +418,7 @@ impl MultipartFramingGuard {
             let rem = &data[pos..];
             match self.stage {
                 MpStage::FindingFirst => {
-                    if let Some(idx) = find_bytes(rem, &self.first_marker) {
+                    if let Some(idx) = self.first_marker.find(rem) {
                         if self.stage_bytes + idx > MAX_MULTIPART_CONTROL_BYTES {
                             return Err("multipart preamble exceeds limit");
                         }
@@ -301,16 +450,12 @@ impl MultipartFramingGuard {
                     }
                 }
                 MpStage::ReadingHeaders => {
-                    let end = find_bytes(rem, b"\r\n\r\n")
-                        .map(|i| (i, 4))
-                        .into_iter()
-                        .chain(find_bytes(rem, b"\n\n").map(|i| (i, 2)))
-                        .min_by_key(|&(i, _)| i);
-                    if let Some((idx, sep_len)) = end {
-                        if self.stage_bytes + idx + sep_len > MAX_MULTIPART_CONTROL_BYTES {
+                    // Match `multer`: only CRLFCRLF terminates part headers.
+                    if let Some(idx) = self.crlf_crlf.find(rem) {
+                        if self.stage_bytes + idx + 4 > MAX_MULTIPART_CONTROL_BYTES {
                             return Err("multipart part headers exceed limit");
                         }
-                        pos += idx + sep_len;
+                        pos += idx + 4;
                         self.stage = MpStage::InBody;
                         self.stage_bytes = 0;
                     } else {
@@ -324,7 +469,7 @@ impl MultipartFramingGuard {
                     }
                 }
                 MpStage::InBody => {
-                    if let Some(idx) = find_bytes(rem, &self.body_marker) {
+                    if let Some(idx) = self.body_marker.find(rem) {
                         pos += idx + self.body_marker.len();
                         self.stage = MpStage::AfterBoundary;
                         self.stage_bytes = 0;
@@ -346,22 +491,19 @@ impl MultipartFramingGuard {
     }
 }
 
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
 /// Apply baseline security headers and content-hashed asset caching.
 ///
-/// Vite emits immutable content-hashed bundles under `/assets/*`; all HTML and
-/// API responses remain `no-cache` so updates take effect immediately.
+/// Vite emits immutable content-hashed bundles under `/assets/*`; authenticated
+/// `/api/*` endpoints use `private, no-store` while HTML documents stay `no-cache`.
 pub(crate) async fn response_headers(req: Request, next: Next) -> Response {
-    let is_hashed_asset = req.uri().path().starts_with("/assets/");
+    let path = req.uri().path();
+    let is_hashed_asset = path.starts_with("/assets/");
+    let is_api = path.starts_with("/api/");
     let mut res = next.run(req).await;
     let cache_control = if is_hashed_asset && res.status().is_success() {
         HeaderValue::from_static("public, max-age=31536000, immutable")
+    } else if is_api {
+        HeaderValue::from_static("private, no-store")
     } else {
         HeaderValue::from_static("no-cache")
     };
@@ -453,7 +595,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             api.headers().get(header::CACHE_CONTROL).unwrap(),
-            "no-cache"
+            "private, no-store"
         );
 
         let missing = client
@@ -544,8 +686,8 @@ mod tests {
             .unwrap();
         assert_eq!(hdr_resp.status(), StatusCode::BAD_REQUEST);
 
-        // Legitimate same-origin multipart upload succeeds.
-        let valid_body = "--TESTBOUND\r\nContent-Disposition: form-data; name=\"target\"\r\n\r\nzh\r\n--TESTBOUND--\r\n";
+        // Legitimate same-origin multipart upload succeeds (including LF-only boundary in body).
+        let valid_body = "--TESTBOUND\r\nContent-Disposition: form-data; name=\"target\"\r\n\r\nzh\n--TESTBOUND\nmore\r\n--TESTBOUND--\r\n";
         let ok = client
             .post(&url)
             .header("Origin", format!("http://{addr}"))
@@ -556,6 +698,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok.status(), StatusCode::OK);
+
+        // Overlong (>256-byte) boundary cannot bypass framing guard.
+        let long_b = "B".repeat(300);
+        let overlong = client
+            .post(&url)
+            .header(
+                "Content-Type",
+                format!("multipart/form-data; boundary={long_b}"),
+            )
+            .body(vec![b'A'; 64])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(overlong.status(), StatusCode::BAD_REQUEST);
+
+        // LF-only `\n\n` in part headers cannot prematurely switch guard into unbounded InBody.
+        let mut fake_hdr = b"--TESTBOUND\r\nX-Fake: 1\n\n".to_vec();
+        fake_hdr.extend(std::iter::repeat_n(
+            b'C',
+            MAX_MULTIPART_CONTROL_BYTES + 4096,
+        ));
+        let fake_resp = client
+            .post(&url)
+            .header("Content-Type", "multipart/form-data; boundary=TESTBOUND")
+            .body(fake_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fake_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Duplicate or whitespace/control-char identity headers are rejected.
+        let mut dup = HeaderMap::new();
+        dup.append("safe_uid", HeaderValue::from_static("alice"));
+        dup.append("safe_uid", HeaderValue::from_static("bob"));
+        assert_eq!(
+            user_identity(&dup, true).err(),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        let mut ws = HeaderMap::new();
+        ws.insert("safe_uid", HeaderValue::from_static("   "));
+        assert_eq!(
+            user_identity(&ws, true).err(),
+            Some(StatusCode::BAD_REQUEST)
+        );
 
         server.abort();
     }

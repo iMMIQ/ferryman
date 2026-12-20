@@ -17,6 +17,9 @@ const TR_LEADING: f64 = 1.42;
 const TR_MIN_SIZE: f64 = 4.5;
 const ASCENT: f64 = 0.82;
 const DESCENT: f64 = 0.24;
+const MAX_PDF_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_PDF_STREAM_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PDF_TOTAL_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
 
 mod extract;
 mod text;
@@ -43,7 +46,16 @@ pub struct PdfDoc {
 
 impl PdfDoc {
     pub fn open(path: &Path) -> Result<Self> {
+        let meta = fs::metadata(path).with_context(|| format!("stat pdf {}", path.display()))?;
+        ensure!(
+            meta.len() <= MAX_PDF_FILE_BYTES,
+            "PDF {} exceeds maximum file size ({} bytes > {MAX_PDF_FILE_BYTES})",
+            path.display(),
+            meta.len()
+        );
         let raw = fs::read(path).with_context(|| format!("read pdf {}", path.display()))?;
+        validate_pdf_streams(&raw)
+            .with_context(|| format!("validate streams in {}", path.display()))?;
         let mut doc = lopdf::Document::load_mem(&raw)
             .map_err(|e| anyhow!("parse {}: {e}", path.display()))?;
         if doc.is_encrypted() {
@@ -52,6 +64,8 @@ impl PdfDoc {
                 path.display()
             );
         }
+        validate_pdf_structure(&doc)
+            .with_context(|| format!("validate structure of {}", path.display()))?;
         normalize_cid_widths(&mut doc);
         let mut collector = GeoCollector::default();
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -166,7 +180,7 @@ impl Document for PdfDoc {
                 })
                 .collect();
             for (frag, piece) in frags.into_iter().zip(split_page_translation(tr, &weights)) {
-                if !piece.trim().is_empty() {
+                if !piece.trim().is_empty() || mode == OutputMode::Replace {
                     tr_by_para.insert(frag, piece);
                 }
             }
@@ -237,11 +251,21 @@ impl Document for PdfDoc {
             };
             let avail_h = (para.top - bot).max(para.size * 0.8);
             box_bounds.insert((pi, xi), (wrap_w, avail_h));
-            layouts.insert(
-                (pi, xi),
-                self.fonts
-                    .layout(tr, wrap_w, avail_h, para.size * TR_SIZE_RATIO)?,
-            );
+            if tr.trim().is_empty() {
+                layouts.insert(
+                    (pi, xi),
+                    text::Layout {
+                        size: (para.size * TR_SIZE_RATIO).max(TR_MIN_SIZE),
+                        lines: Vec::new(),
+                    },
+                );
+            } else {
+                layouts.insert(
+                    (pi, xi),
+                    self.fonts
+                        .layout(tr, wrap_w, avail_h, para.size * TR_SIZE_RATIO)?,
+                );
+            }
         }
 
         let (mut kdoc, mut rendered) = (krilla::Document::new(), Vec::new());
@@ -361,10 +385,21 @@ impl Document for PdfDoc {
             );
             let obj_count = u32::try_from(kpdf.objects.len())
                 .context("translated PDF overlay exceeds object count limit")?;
+            // Reserve headroom for post-merge add_object calls (up to 5 per rendered page
+            // in Replace mode) plus lopdf::Document::save's XRef allocation (+2).
+            let post_merge_headroom = u32::try_from(rendered.len())
+                .ok()
+                .and_then(|n| n.checked_mul(5))
+                .and_then(|n| n.checked_add(2))
+                .ok_or_else(|| anyhow!("PDF object IDs overflow u32"))?;
             let start_id = doc
                 .max_id
                 .checked_add(1)
-                .filter(|s| s.checked_add(obj_count).is_some())
+                .filter(|s| {
+                    s.checked_add(obj_count)
+                        .and_then(|end| end.checked_add(post_merge_headroom))
+                        .is_some()
+                })
                 .ok_or_else(|| anyhow!("PDF object IDs overflow u32"))?;
             kpdf.renumber_objects_with(start_id);
             let kpages: Vec<ObjectId> = kpdf.get_pages().into_values().collect();
@@ -480,10 +515,280 @@ impl Document for PdfDoc {
                 }
             }
         }
+        ensure!(doc.max_id <= u32::MAX - 2, "PDF object IDs overflow u32");
         doc.save(out)
             .with_context(|| format!("write pdf {}", out.display()))?;
         Ok(())
     }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    let first = needle[0];
+    let mut i = 0;
+    let limit = haystack.len() - needle.len();
+    while i <= limit {
+        if let Some(rel) = haystack[i..=limit].iter().position(|&b| b == first) {
+            let pos = i + rel;
+            if &haystack[pos..pos + needle.len()] == needle {
+                return Some(pos);
+            }
+            i = pos + 1;
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+fn bounded_deflate_size(deflate: &[u8], limit: usize) -> Result<usize> {
+    if deflate.is_empty() || deflate.len() > (u32::MAX as usize - 128) {
+        return Ok(0);
+    }
+    let c_len = deflate.len() as u32;
+    let u_len = limit.saturating_add(1).min(u32::MAX as usize - 1) as u32;
+    let cd_offset = 31u32 + c_len;
+    let mut buf = Vec::with_capacity(deflate.len() + 100);
+    // Local file header (30 + 1 bytes)
+    buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    buf.extend_from_slice(&20u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&8u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&c_len.to_le_bytes());
+    buf.extend_from_slice(&u_len.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.push(b'a');
+    buf.extend_from_slice(deflate);
+    // Central directory header (46 + 1 bytes)
+    buf.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    buf.extend_from_slice(&20u16.to_le_bytes());
+    buf.extend_from_slice(&20u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&8u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&c_len.to_le_bytes());
+    buf.extend_from_slice(&u_len.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.push(b'a');
+    // End of central directory (22 bytes)
+    buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&47u32.to_le_bytes());
+    buf.extend_from_slice(&cd_offset.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+
+    let Ok(mut za) = zip::ZipArchive::new(std::io::Cursor::new(buf)) else {
+        return Ok(0);
+    };
+    let Ok(mut entry) = za.by_index(0) else {
+        return Ok(0);
+    };
+    let mut total = 0usize;
+    let mut scratch = [0u8; 8192];
+    loop {
+        match std::io::Read::read(&mut entry, &mut scratch) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n);
+                ensure!(
+                    total <= limit,
+                    "PDF FlateDecode stream exceeds decompressed byte limit ({limit} bytes)"
+                );
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(total)
+}
+
+/// Pre-scan raw PDF `stream`..`endstream` payloads for FlateDecode decompression bombs
+/// before `lopdf::Document::load_mem` unpacks `/ObjStm` or `pdf-extract` unpacks content streams.
+fn validate_pdf_streams(raw: &[u8]) -> Result<()> {
+    let mut total_decompressed = 0usize;
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let Some(rel) = find_subslice(&raw[pos..], b"stream") else {
+            break;
+        };
+        let kw = pos + rel;
+        let preceded_ok = kw == 0
+            || matches!(
+                raw[kw - 1],
+                b' ' | b'\t' | b'\r' | b'\n' | b'>' | b']' | b')'
+            );
+        let after_kw = kw + 6;
+        let data_start = if preceded_ok && raw[after_kw..].starts_with(b"\r\n") {
+            Some(after_kw + 2)
+        } else if preceded_ok && raw[after_kw..].starts_with(b"\n") {
+            Some(after_kw + 1)
+        } else {
+            None
+        };
+        let Some(start) = data_start else {
+            pos = after_kw;
+            continue;
+        };
+        let Some(end_rel) = find_subslice(&raw[start..], b"endstream") else {
+            break;
+        };
+        let data = &raw[start..start + end_rel];
+        if data.len() >= 6 {
+            let (cmf, flg) = (data[0], data[1]);
+            let is_zlib = (cmf & 0x0f) == 8
+                && (cmf >> 4) <= 7
+                && ((u16::from(cmf) * 256 + u16::from(flg)) % 31 == 0);
+            if is_zlib {
+                let offset = if (flg & 0x20) != 0 { 6 } else { 2 };
+                if offset < data.len() {
+                    let rem_total =
+                        MAX_PDF_TOTAL_DECOMPRESSED_BYTES.saturating_sub(total_decompressed);
+                    let cap = MAX_PDF_STREAM_DECOMPRESSED_BYTES.min(rem_total);
+                    let n = bounded_deflate_size(&data[offset..], cap)?;
+                    total_decompressed = total_decompressed.saturating_add(n);
+                    ensure!(
+                        total_decompressed <= MAX_PDF_TOTAL_DECOMPRESSED_BYTES,
+                        "PDF total decompressed stream size exceeds limit"
+                    );
+                }
+            }
+        }
+        pos = start + end_rel + 9;
+    }
+    Ok(())
+}
+
+/// Pre-validate PDF `/Parent` chains and Form XObject `/Do` graphs so `pdf-extract`
+/// cannot hit an uncatchable stack overflow on cyclic PDF structures.
+fn validate_pdf_structure(doc: &lopdf::Document) -> Result<()> {
+    let pages = doc.get_pages();
+    let mut checked_forms = HashSet::new();
+    for page_id in pages.into_values() {
+        let mut visited = HashSet::new();
+        visited.insert(page_id);
+        let mut cur_id = page_id;
+        for _ in 0..256 {
+            let Ok(dict) = doc.get_dictionary(cur_id) else {
+                break;
+            };
+            let Ok(parent) = dict.get(b"Parent") else {
+                break;
+            };
+            let Ok(parent_id) = parent.as_reference() else {
+                break;
+            };
+            ensure!(
+                visited.insert(parent_id),
+                "PDF page /Parent chain contains a cycle"
+            );
+            cur_id = parent_id;
+        }
+        if let Ok(dict) = doc.get_dictionary(cur_id)
+            && dict.get(b"Parent").and_then(Object::as_reference).is_ok()
+        {
+            bail!("PDF page /Parent chain exceeds maximum depth");
+        }
+
+        if let Ok(page_dict) = doc.get_dictionary(page_id)
+            && let Some(res_obj) = inherited(doc, page_dict, b"Resources")
+            && let Some(res_dict) = resolve_dict(doc, res_obj)
+            && let Some(xobjs) = res_dict
+                .get(b"XObject")
+                .ok()
+                .and_then(|o| resolve_dict(doc, o))
+        {
+            let mut active = HashSet::new();
+            validate_xobject_dict(doc, &xobjs, &mut active, &mut checked_forms, 0)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_xobject_dict(
+    doc: &lopdf::Document,
+    xobjs: &Dictionary,
+    active: &mut HashSet<ObjectId>,
+    checked: &mut HashSet<ObjectId>,
+    depth: usize,
+) -> Result<()> {
+    ensure!(
+        depth <= 64,
+        "PDF Form XObject nesting exceeds maximum depth"
+    );
+    for (_, val) in xobjs.iter() {
+        let Ok(xid) = val.as_reference() else {
+            continue;
+        };
+        let Ok(Object::Stream(st)) = doc.get_object(xid) else {
+            continue;
+        };
+        let is_form = st.dict.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) == Some(b"Form");
+        if !is_form {
+            continue;
+        }
+        ensure!(
+            !active.contains(&xid),
+            "PDF Form XObject contains a recursive reference cycle"
+        );
+        if checked.contains(&xid) {
+            continue;
+        }
+        ensure!(
+            checked.len() < 10_000,
+            "PDF Form XObject count exceeds maximum limit"
+        );
+        active.insert(xid);
+
+        let own_xobjs = st
+            .dict
+            .get(b"Resources")
+            .ok()
+            .and_then(|o| resolve_dict(doc, o))
+            .and_then(|r| r.get(b"XObject").ok().and_then(|o| resolve_dict(doc, o)));
+
+        // Inspect `Do` operators in the Form XObject stream against its active XObject map.
+        let effective_xobjs = own_xobjs.as_ref().unwrap_or(xobjs);
+        if let Ok(bytes) = st.decompressed_content()
+            && let Ok(content) = lopdf::content::Content::decode(&bytes)
+        {
+            let mut do_refs = Dictionary::new();
+            for op in &content.operations {
+                if op.operator == "Do"
+                    && let Some(Object::Name(name)) = op.operands.first()
+                    && let Ok(target) = effective_xobjs.get(name)
+                {
+                    do_refs.set(name.clone(), target.clone());
+                }
+            }
+            if !do_refs.is_empty() {
+                validate_xobject_dict(doc, &do_refs, active, checked, depth + 1)?;
+            }
+        }
+
+        if let Some(ref sub) = own_xobjs {
+            validate_xobject_dict(doc, sub, active, checked, depth + 1)?;
+        }
+
+        active.remove(&xid);
+        checked.insert(xid);
+    }
+    Ok(())
 }
 
 fn fill_rgb((r, g, b): (u8, u8, u8)) -> Fill {
@@ -1097,5 +1402,100 @@ mod tests {
             .unwrap();
         let empty_doc = lopdf::Document::load_mem(&fs::read(&empty_out).unwrap()).unwrap();
         assert_eq!(empty_doc.get_pages().len(), 1);
+
+        // Standard Bidi format marks (LRM/RLM/ALM) are ignorable and never trigger missing-glyph errors.
+        let bidi_shaped = fonts.shape("Hello \u{200E}\u{200F}\u{061C}World").unwrap();
+        assert!(bidi_shaped.width > 0.0);
+
+        // Cyclic /Parent chains and recursive Form XObject /Do loops are rejected before pdf-extract.
+        let mut cyc_parent = lopdf::Document::with_version("1.5");
+        let p_id = cyc_parent.new_object_id();
+        let pages_id = cyc_parent.new_object_id();
+        let cat_id = cyc_parent.new_object_id();
+        let mut p_dict = Dictionary::new();
+        p_dict.set("Type", "Page");
+        p_dict.set("Parent", p_id);
+        p_dict.set("MediaBox", vec![0.into(), 0.into(), 200.into(), 200.into()]);
+        cyc_parent.objects.insert(p_id, Object::Dictionary(p_dict));
+        let mut pages_dict = Dictionary::new();
+        pages_dict.set("Type", "Pages");
+        pages_dict.set("Kids", vec![p_id.into()]);
+        pages_dict.set("Count", 1);
+        cyc_parent
+            .objects
+            .insert(pages_id, Object::Dictionary(pages_dict));
+        let mut cat_dict = Dictionary::new();
+        cat_dict.set("Type", "Catalog");
+        cat_dict.set("Pages", pages_id);
+        cyc_parent
+            .objects
+            .insert(cat_id, Object::Dictionary(cat_dict));
+        cyc_parent.trailer.set("Root", cat_id);
+        assert!(validate_pdf_structure(&cyc_parent).is_err());
+
+        let mut cyc_xobj = lopdf::Document::with_version("1.5");
+        let x_id = cyc_xobj.new_object_id();
+        let mut x_dict = Dictionary::new();
+        x_dict.set("Type", "XObject");
+        x_dict.set("Subtype", "Form");
+        x_dict.set("BBox", vec![0.into(), 0.into(), 100.into(), 100.into()]);
+        cyc_xobj.objects.insert(
+            x_id,
+            Object::Stream(Stream::new(x_dict, b"/F1 Do".to_vec())),
+        );
+        let p2_id = cyc_xobj.new_object_id();
+        let pages2_id = cyc_xobj.new_object_id();
+        let cat2_id = cyc_xobj.new_object_id();
+        let mut xobj_map = Dictionary::new();
+        xobj_map.set("F1", x_id);
+        let mut res_dict = Dictionary::new();
+        res_dict.set("XObject", Object::Dictionary(xobj_map));
+        let mut p2_dict = Dictionary::new();
+        p2_dict.set("Type", "Page");
+        p2_dict.set("Parent", pages2_id);
+        p2_dict.set("MediaBox", vec![0.into(), 0.into(), 200.into(), 200.into()]);
+        p2_dict.set("Resources", Object::Dictionary(res_dict));
+        cyc_xobj.objects.insert(p2_id, Object::Dictionary(p2_dict));
+        let mut pages2_dict = Dictionary::new();
+        pages2_dict.set("Type", "Pages");
+        pages2_dict.set("Kids", vec![p2_id.into()]);
+        pages2_dict.set("Count", 1);
+        cyc_xobj
+            .objects
+            .insert(pages2_id, Object::Dictionary(pages2_dict));
+        let mut cat2_dict = Dictionary::new();
+        cat2_dict.set("Type", "Catalog");
+        cat2_dict.set("Pages", pages2_id);
+        cyc_xobj
+            .objects
+            .insert(cat2_id, Object::Dictionary(cat2_dict));
+        cyc_xobj.trailer.set("Root", cat2_id);
+        assert!(validate_pdf_structure(&cyc_xobj).is_err());
+
+        // normalize_cid_widths resolves indirect references in /W instead of truncating.
+        let mut cid_doc = lopdf::Document::with_version("1.5");
+        let w_arr_id = cid_doc.add_object(Object::Array(vec![500.into(), 600.into()]));
+        let mut cid_font = Dictionary::new();
+        cid_font.set("CIDSystemInfo", Object::Dictionary(Dictionary::new()));
+        cid_font.set(
+            "W",
+            vec![
+                1.into(),
+                Object::Array(vec![400.into()]),
+                2.into(),
+                w_arr_id.into(),
+            ],
+        );
+        let font_id = cid_doc.add_object(Object::Dictionary(cid_font));
+        normalize_cid_widths(&mut cid_doc);
+        let new_w = cid_doc
+            .get_dictionary(font_id)
+            .unwrap()
+            .get(b"W")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(new_w.len(), 2);
+        assert_eq!(new_w[1].as_array().unwrap().len(), 3);
     }
 }

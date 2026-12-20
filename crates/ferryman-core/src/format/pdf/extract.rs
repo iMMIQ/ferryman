@@ -217,8 +217,12 @@ impl OutputDev for GeoCollector {
         let same_baseline = !self.buf.is_empty()
             && (y - self.y).abs() <= size.max(self.size) * 0.35
             && angle_diff(angle, self.angle) <= 0.1;
-        let same_ltr =
-            same_baseline && x >= self.last_x1 - size * 0.25 && x - self.last_x1 <= size * 1.7;
+        let is_combining = same_baseline
+            && adv <= f64::EPSILON
+            && x >= self.x0 - size * 0.25
+            && x <= self.last_x1 + size * 0.25;
+        let same_ltr = is_combining
+            || (same_baseline && x >= self.last_x1 - size * 0.25 && x - self.last_x1 <= size * 1.7);
         let rtl_gap = self.x0 - (x + adv);
         let same_rtl = same_baseline
             && !same_ltr
@@ -236,7 +240,7 @@ impl OutputDev for GeoCollector {
             }
             if ch == " " {
                 self.run_ws += adv + spacing;
-            } else {
+            } else if !is_combining {
                 let gap = if same_rtl { rtl_gap } else { x - self.last_x1 };
                 if gap > size * 0.14 && !self.buf.ends_with(' ') {
                     self.buf.push(' ');
@@ -289,24 +293,45 @@ pub(super) fn normalize_cid_widths(doc: &mut lopdf::Document) {
         };
         const MAX_CID: i64 = 65_535;
         const MAX_CID_ENTRIES: usize = 65_536;
-        let (mut widths, mut i) = (BTreeMap::new(), 0);
+        let (mut widths, mut i, mut valid) = (BTreeMap::new(), 0, true);
         while i + 1 < entries.len() && widths.len() < MAX_CID_ENTRIES {
-            let Ok(c) = entries[i].as_i64() else { break };
-            if let Ok(wa) = entries[i + 1].as_array() {
-                for (j, w) in wa.iter().enumerate() {
+            let Ok((_, c_obj)) = doc.dereference(&entries[i]) else {
+                valid = false;
+                break;
+            };
+            let Ok(c) = c_obj.as_i64() else {
+                valid = false;
+                break;
+            };
+            let Ok((_, next_obj)) = doc.dereference(&entries[i + 1]) else {
+                valid = false;
+                break;
+            };
+            if let Ok(wa) = next_obj.as_array() {
+                for (j, w_raw) in wa.iter().enumerate() {
                     if widths.len() >= MAX_CID_ENTRIES {
                         break;
                     }
+                    let Ok((_, w)) = doc.dereference(w_raw) else {
+                        valid = false;
+                        break;
+                    };
                     if let (Some(g), Some(v)) = (c.checked_add(j as i64), num(w))
                         && (0..=MAX_CID).contains(&g)
                     {
                         widths.insert(g, v);
                     }
                 }
+                if !valid {
+                    break;
+                }
                 i += 2;
-            } else if let (Ok(last), Some(w)) =
-                (entries[i + 1].as_i64(), entries.get(i + 2).and_then(num))
-            {
+            } else if let (Ok(last), Some(w)) = (
+                next_obj.as_i64(),
+                entries
+                    .get(i + 2)
+                    .and_then(|o| doc.dereference(o).ok().and_then(|(_, d)| num(d))),
+            ) {
                 let start = c.max(0);
                 let end = last.min(MAX_CID);
                 if start <= end {
@@ -319,10 +344,11 @@ pub(super) fn normalize_cid_widths(doc: &mut lopdf::Document) {
                 }
                 i += 3;
             } else {
+                valid = false;
                 break;
             }
         }
-        if widths.is_empty() {
+        if !valid || widths.is_empty() {
             continue;
         }
         let (mut new_w, mut run): (Vec<Object>, Vec<(i64, f64)>) = (Vec::new(), Vec::new());

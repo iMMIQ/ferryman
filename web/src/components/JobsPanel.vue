@@ -54,7 +54,8 @@ const detailQuery = useQuery<Job>({
       return false;
     }
     const d = q.state.data;
-    return d && terminal(d) ? false : 2500;
+    if (d && terminal(d)) return false;
+    return s.sseState === "live" ? 15000 : 2500;
   },
   refetchIntervalInBackground: false,
 });

@@ -7,11 +7,13 @@ import {
   fileExtension,
   formatDuration,
   generateUuid,
+  isModelAvailable,
   jobTimingHint,
   outputName,
 } from "../web/src/lib/format";
 import { t, useI18n } from "../web/src/composables/useI18n";
 import { dictionaries } from "../web/src/lib/i18n";
+import type { ModelInfo } from "../web/src/lib/generated/ModelInfo";
 import type { Job } from "../web/src/lib/types";
 
 let server: http.Server, origin: string;
@@ -140,4 +142,33 @@ test("i18n single-pass interpolation preserves placeholders inside values and ha
     assert.ok(dictionaries[loc]["common.close"]);
   }
   setLocale("zh-CN");
+});
+
+test("isModelAvailable gates discovered models on reported server_max_active", () => {
+  const base: ModelInfo = {
+    target: {
+      id: "discovered:demo",
+      name: "Demo",
+      base_url: "http://127.0.0.1:8088/v1",
+      model_id: "demo",
+      adapter: "generic",
+      context_length: 2048,
+      max_output_tokens: 768,
+      concurrency: 1,
+    },
+    source: "discovered",
+    category: "chat",
+    deployment_status: "succeeded",
+    runtime_status: "running",
+    available: true,
+    has_api_key: false,
+    server_max_active: null,
+    devices: [],
+  };
+  assert.equal(isModelAvailable(base), false);
+  assert.equal(isModelAvailable({ ...base, server_max_active: 4 }), true);
+  assert.equal(
+    isModelAvailable({ ...base, source: "custom", server_max_active: null }),
+    true,
+  );
 });

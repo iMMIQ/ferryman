@@ -257,9 +257,12 @@ pub async fn run_batch_controlled(
         concurrency,
     };
 
+    // Cap simultaneously open parsed documents in RAM while inner unit concurrency
+    // still saturates the model endpoint at full `concurrency`.
+    let file_concurrency = concurrency.min(4);
     stream::iter(inputs)
         .map(|input| run_one_file(engine, &ctx, input))
-        .buffer_unordered(concurrency)
+        .buffer_unordered(file_concurrency)
         .for_each(|()| async {})
         .await;
 

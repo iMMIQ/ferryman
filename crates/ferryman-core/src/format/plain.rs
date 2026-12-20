@@ -225,7 +225,7 @@ fn parse_timed(norm: &str) -> Vec<Cue> {
                 .find(|l| !l.trim().is_empty())
                 .is_some_and(|l| {
                     let t = l.trim_start();
-                    ["NOTE", "STYLE", "REGION"].iter().any(|kw| {
+                    ["WEBVTT", "NOTE", "STYLE", "REGION"].iter().any(|kw| {
                         t == *kw
                             || t.strip_prefix(kw)
                                 .is_some_and(|r| r.starts_with([' ', '\t']))
@@ -478,5 +478,19 @@ mod tests {
             OutputMode::Replace,
         );
         assert_eq!(txt_cr_out, "第一行\n第二行\n第三行\n");
+
+        // WebVTT header line containing `-->` must pass through untranslated.
+        let vtt_hdr = PlainDoc::parse(
+            "WEBVTT - EN --> ZH\nKind: captions\nLanguage: en\n\n00:00:01.000 --> 00:00:02.000\nHello\n",
+            PlainKind::Vtt,
+        );
+        assert_eq!(
+            vtt_hdr
+                .segments()
+                .into_iter()
+                .map(|s| s.text)
+                .collect::<Vec<_>>(),
+            vec!["Hello"]
+        );
     }
 }

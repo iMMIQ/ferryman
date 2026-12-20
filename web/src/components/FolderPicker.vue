@@ -169,7 +169,12 @@ function confirm() {
 async function create() {
   if (s.creating || s.loading) return;
   const trimmed = name.value.trim();
-  if (!trimmed || /[\\/]/.test(name.value) || [".", ".."].includes(trimmed))
+  if (
+    !trimmed ||
+    /[\\/]/.test(name.value) ||
+    trimmed.startsWith(".") ||
+    [".", ".."].includes(trimmed)
+  )
     return void (s.createError = t("folder.invalidName"));
   const path = s.path ? `${s.path}/${trimmed}` : trimmed;
   s.creating = true;

@@ -189,6 +189,7 @@ async fn run_job(state: &AppState, claim: &ClaimedJob, shutdown: CancellationTok
                     p_rec.translated,
                     p_rec.failed_segments,
                 ) = (p.total, p.completed, p.translated, p.failed);
+                p_rec.updated_at = crate::now_epoch_seconds();
                 p_coord.emit_live_progress(&p_owner, &p_rec);
                 if last_db.elapsed() >= Duration::from_secs(3) {
                     last_db = Instant::now();
@@ -270,12 +271,13 @@ pub(crate) async fn save_job_result(entry: &JobEntry) -> Result<()> {
     let target = parent.join(target.file_name().context("output path has no filename")?);
     let out_hash = file_sha256(&entry.output).await?;
     let retry_hash = entry.retry_base_hash.as_deref();
-    let overwrite = entry.overwrite || retry_hash.is_some();
+    let mut target_existed = false;
 
     #[cfg(unix)]
     let mut existing_perms: Option<std::fs::Permissions> = None;
     match tokio::fs::symlink_metadata(&target).await {
         Ok(m) if m.is_file() && !m.file_type().is_symlink() => {
+            target_existed = true;
             #[cfg(unix)]
             {
                 existing_perms = Some(m.permissions());
@@ -294,7 +296,7 @@ pub(crate) async fn save_job_result(entry: &JobEntry) -> Result<()> {
             }
         }
         Ok(_) => bail!("output target is not a regular file"),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !overwrite => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !entry.overwrite => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             bail!("overwrite target no longer exists")
         }
@@ -316,15 +318,16 @@ pub(crate) async fn save_job_result(entry: &JobEntry) -> Result<()> {
     tokio::io::copy(&mut tokio::fs::File::open(&entry.output).await?, &mut dst).await?;
     dst.sync_all().await?;
     drop(dst);
-    if let Some(base) = retry_hash {
+    if target_existed && let Some(base) = retry_hash {
         ensure!(
             file_sha256(&target).await? == base,
             "保存位置在补译期间被修改，结果已保留在任务内，请下载后另存"
         );
     }
+    let should_replace = entry.overwrite || target_existed;
     let src_output = entry.output.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
-        if overwrite {
+        if should_replace {
             #[cfg(unix)]
             if let Some(perms) = existing_perms {
                 std::fs::set_permissions(&tmp_path, perms)

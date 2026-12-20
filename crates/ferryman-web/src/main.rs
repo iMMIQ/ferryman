@@ -236,7 +236,7 @@ struct ClientConfig {
 async fn config() -> Json<ClientConfig> {
     Json(ClientConfig {
         formats: vec![
-            "epub", "docx", "pdf", "srt", "vtt", "ass", "ssa", "lrc", "txt", "md",
+            "epub", "docx", "pdf", "srt", "vtt", "ass", "ssa", "lrc", "txt", "md", "markdown",
         ],
         storages: vec![StorageKind::Documents, StorageKind::RemoteFs],
         max_upload_bytes: MAX_UPLOAD_BYTES,
@@ -316,8 +316,18 @@ fn run_healthcheck(listen: &str) -> Result<()> {
     stream.set_write_timeout(Some(timeout))?;
     stream.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
     let mut buf = [0u8; 64];
-    let n = stream.read(&mut buf)?;
-    let status_line = std::str::from_utf8(&buf[..n])
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = stream.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+        if buf[..filled].contains(&b'\n') {
+            break;
+        }
+    }
+    let status_line = std::str::from_utf8(&buf[..filled])
         .unwrap_or("")
         .lines()
         .next()
@@ -789,9 +799,26 @@ mod tests {
                 .is_empty()
         );
 
+        // Non-overwrite retry succeeds even if the user deleted the partial output file.
+        let del_root = tmp.path().join("del-retry-root");
+        std::fs::create_dir_all(&del_root).unwrap();
+        let del_target = del_root.join("book.bilingual.txt");
+        let del_dir = tmp.path().join("del-retry-job");
+        let mut del_entry = test_entry(del_dir, &u().owner, JobStatus::Writing, 1);
+        std::fs::write(&del_entry.output, "complete").unwrap();
+        del_entry.save_root = Some(del_root);
+        del_entry.save_to = Some(del_target.clone());
+        del_entry.overwrite = false;
+        del_entry.retry_base_hash = Some("deadbeef".into());
+        runner::save_job_result(&del_entry).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&del_target).unwrap(), "complete");
+
         // SSRF protection applies to custom model save as well as probe, and concurrency is capped.
         for bad_url in [
             "http://169.254.169.254/latest/meta-data",
+            "http://100.100.100.200/latest/meta-data",
+            "http://0.1.2.3:8080/v1",
+            "http://[64:ff9b::169.254.169.254]/v1",
             "http://metadata.google.internal./v1",
             "http://0.0.0.0:8080/v1",
         ] {

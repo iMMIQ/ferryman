@@ -100,10 +100,10 @@ pub(crate) async fn resolve_storage_path(
     };
     let mount = tokio::fs::canonicalize(base)
         .await
-        .with_context(|| format!("storage mount is unavailable: {}", base.display()))?;
+        .context("storage mount is unavailable")?;
     let user = tokio::fs::canonicalize(mount.join(&identity.uid))
         .await
-        .with_context(|| format!("storage is unavailable for user {}", identity.uid))?;
+        .context("user storage is unavailable")?;
     ensure!(
         user.starts_with(&mount),
         "user storage escapes its mounted directory"
@@ -206,6 +206,7 @@ pub(super) async fn list_documents(
     id: UserIdentity,
     Query(q): Query<DocumentQuery>,
 ) -> AppResult {
+    normalize_relative_path(&q.path).map_err(AppError::bad)?;
     let (_, dir, rel) = resolve_storage_path(&s.config, &id, q.storage, &q.path)
         .await
         .map_err(AppError::not_found)?;
@@ -271,6 +272,10 @@ pub(super) async fn create_document_directory(
     let name = rel
         .file_name()
         .ok_or_else(|| AppError::bad("invalid folder name"))?;
+    let name_str = name.to_string_lossy();
+    if name_str.starts_with('.') || name_str.chars().any(char::is_control) {
+        return Err(AppError::bad("invalid folder name"));
+    }
     let parent_rel = rel.parent().unwrap_or_else(|| FsPath::new(""));
     let (root, parent, _) =
         resolve_storage_path(&s.config, &id, r.storage, &path_for_api(parent_rel))
@@ -288,6 +293,14 @@ pub(super) async fn create_document_directory(
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(AppError::conflict("folder already exists"));
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidFilename
+            ) =>
+        {
+            return Err(AppError::bad("invalid folder name"));
         }
         Err(e) => return Err(AppError::internal(e)),
     }

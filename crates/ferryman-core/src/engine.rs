@@ -25,7 +25,7 @@ pub fn build_translation_client(
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none());
-    if let Some(token) = bearer_token {
+    if let Some(token) = bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
         let mut headers = HeaderMap::new();
         let mut value = HeaderValue::from_str(&format!("Bearer {token}"))?;
         value.set_sensitive(true);

@@ -122,6 +122,8 @@ async fn main() -> Result<()> {
             files.len()
         );
         files
+    } else if !cli.input.exists() && cli.input.extension().is_none() {
+        anyhow::bail!("input path does not exist: {}", cli.input.display());
     } else {
         Format::from_path(&cli.input)?;
         vec![cli.input.clone()]
@@ -138,9 +140,16 @@ async fn main() -> Result<()> {
         .or_else(|| std::env::var("FERRYMAN_API_KEY").ok())
         .filter(|k| !k.is_empty());
     let client = build_translation_client(Duration::from_secs(cli.timeout), api_key.as_deref())?;
-    let cache = (!cli.no_cache)
-        .then(|| Cache::open(cli.cache_dir.or_else(default_cache_dir)))
-        .flatten();
+    let cache =
+        if cli.no_cache {
+            None
+        } else if let Some(dir) = cli.cache_dir {
+            Some(Cache::open(Some(dir.clone())).ok_or_else(|| {
+                anyhow::anyhow!("failed to open cache directory: {}", dir.display())
+            })?)
+        } else {
+            Cache::open(default_cache_dir())
+        };
     let prompt_char_budget = target.prompt_char_budget();
     let engine = Engine::new(client, target, target_lang, cache);
 
@@ -155,8 +164,26 @@ async fn main() -> Result<()> {
     let cancel = CancellationToken::new();
     let sig = cancel.clone();
     let sig_task = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            sig.cancel();
+        #[cfg(unix)]
+        let term = async {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut s) => {
+                    s.recv().await;
+                }
+                Err(_) => std::future::pending::<()>().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let term = std::future::pending::<()>();
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                if res.is_ok() {
+                    sig.cancel();
+                }
+            }
+            () = term => {
+                sig.cancel();
+            }
         }
     });
     let bar = pb.clone();

@@ -38,6 +38,8 @@ fn is_block_tag(local: &str) -> bool {
             | "td"
             | "th"
             | "caption"
+            | "summary"
+            | "address"
     )
 }
 
@@ -64,8 +66,21 @@ fn is_container_tag(local: &str) -> bool {
             | "header"
             | "footer"
             | "figure"
+            | "main"
+            | "details"
             | "hr"
     )
+}
+
+fn qualify_tag(prefix: Option<&str>, local: &str) -> String {
+    match prefix {
+        Some(p) if !p.is_empty() => format!("{p}:{local}"),
+        _ => local.to_owned(),
+    }
+}
+
+fn tag_prefix(raw: &str) -> Option<String> {
+    raw.split_once(':').map(|(p, _)| p.to_owned())
 }
 
 fn decode_general_ref(r: &BytesRef<'_>) -> String {
@@ -94,11 +109,13 @@ struct Block {
     leaf: bool,
     insert: Option<InsertPos>,
     runs: Vec<TextRun>,
+    br_spans: Vec<(usize, usize)>,
 }
 
 struct FileIr {
     entry_idx: usize,
     has_bom: bool,
+    xhtml_prefix: Option<String>,
     events: Vec<Event<'static>>,
     head_end: Option<usize>,
     blocks: Vec<Block>,
@@ -118,9 +135,9 @@ impl EpubDoc {
         for cpath in &content {
             let Some(idx) = zip.find(cpath) else { continue };
             let src = String::from_utf8_lossy(&zip.entries[idx].data);
-            if let Ok(file_ir) = parse_xhtml(idx, &src) {
-                files.push(file_ir);
-            }
+            let file_ir =
+                parse_xhtml(idx, &src).with_context(|| format!("parse EPUB chapter {cpath}"))?;
+            files.push(file_ir);
         }
         ensure!(
             !files.is_empty(),
@@ -145,31 +162,49 @@ impl EpubDoc {
     }
 }
 
-fn build_style_events() -> Vec<Event<'static>> {
-    let mut start = BytesStart::new("style");
+fn build_style_events(prefix: Option<&str>) -> Vec<Event<'static>> {
+    let tag = qualify_tag(prefix, "style");
+    let mut start = BytesStart::new(tag.clone());
     start.push_attribute(("type", "text/css"));
     vec![
         Event::Start(start),
         Event::Text(BytesText::from_escaped(STYLE_CSS).into_owned()),
-        Event::End(BytesEnd::new("style")),
+        Event::End(BytesEnd::new(tag)),
     ]
 }
 
-fn build_bilingual_events(tag: &str, translation: &str) -> Vec<Event<'static>> {
+fn push_text_with_br(out: &mut Vec<Event<'static>>, text: &str, br_tag: &str) {
+    let norm = text.replace("\r\n", "\n").replace('\r', "\n");
+    for (i, line) in norm.split('\n').enumerate() {
+        if i > 0 {
+            out.push(Event::Empty(BytesStart::new(br_tag.to_owned())));
+        }
+        let clean = strip_xml_forbidden(line);
+        if !clean.is_empty() {
+            out.push(Event::Text(BytesText::new(&clean).into_owned()));
+        }
+    }
+}
+
+fn build_bilingual_events(
+    prefix: Option<&str>,
+    tag: &str,
+    translation: &str,
+) -> Vec<Event<'static>> {
     let wt: &'static str = match tag {
         "dt" => "dt",
         "dd" => "dd",
         "span" => "span",
         _ => "p",
     };
-    let mut start = BytesStart::new(wt);
+    let qtag = qualify_tag(prefix, wt);
+    let br_tag = qualify_tag(prefix, "br");
+    let mut start = BytesStart::new(qtag.clone());
     start.push_attribute(("class", "hy-zh"));
-    let clean = strip_xml_forbidden(translation);
-    vec![
-        Event::Start(start),
-        Event::Text(BytesText::new(&clean).into_owned()),
-        Event::End(BytesEnd::new(wt)),
-    ]
+    let mut out = vec![Event::Start(start)];
+    push_text_with_br(&mut out, translation, &br_tag);
+    out.push(Event::End(BytesEnd::new(qtag)));
+    out
 }
 
 impl Document for EpubDoc {
@@ -202,6 +237,7 @@ impl Document for EpubDoc {
                 buf.extend_from_slice("\u{FEFF}".as_bytes());
             }
             let mut writer = Writer::new(buf);
+            let prefix = file.xhtml_prefix.as_deref();
 
             match mode {
                 OutputMode::Bilingual => {
@@ -211,14 +247,14 @@ impl Document for EpubDoc {
                         before
                             .entry(head_end)
                             .or_default()
-                            .extend(build_style_events());
+                            .extend(build_style_events(prefix));
                     }
                     for (bi, b) in file.blocks.iter().enumerate().filter(|(_, b)| b.leaf) {
                         let Some(&tr) = per_file[fi].get(&bi) else {
                             continue;
                         };
                         if let Some(pos) = b.insert {
-                            let evs = build_bilingual_events(&b.tag, tr);
+                            let evs = build_bilingual_events(prefix, &b.tag, tr);
                             match pos {
                                 InsertPos::Before(idx) => {
                                     before.entry(idx).or_default().extend(evs)
@@ -242,11 +278,16 @@ impl Document for EpubDoc {
                     }
                 }
                 OutputMode::Replace => {
+                    let br_tag = qualify_tag(prefix, "br");
                     let mut run_repls: HashMap<usize, (usize, String)> = HashMap::new();
+                    let mut br_skips: HashMap<usize, usize> = HashMap::new();
                     for (bi, b) in file.blocks.iter().enumerate().filter(|(_, b)| b.leaf) {
                         let Some(&tr) = per_file[fi].get(&bi) else {
                             continue;
                         };
+                        for &(s, e) in &b.br_spans {
+                            br_skips.insert(s, e);
+                        }
                         let weights: Vec<usize> = b.runs.iter().map(|r| r.weight).collect();
                         for (run, piece) in b.runs.iter().zip(distribute_graphemes(tr, &weights)) {
                             if run.weight == 0 {
@@ -257,10 +298,15 @@ impl Document for EpubDoc {
                     }
                     let mut idx = 0;
                     while idx < file.events.len() {
+                        if let Some(&end_idx) = br_skips.get(&idx) {
+                            idx = end_idx + 1;
+                            continue;
+                        }
                         if let Some((end_idx, piece)) = run_repls.get(&idx) {
-                            let clean = strip_xml_forbidden(piece);
-                            if !clean.is_empty() {
-                                writer.write_event(Event::Text(BytesText::new(&clean)))?;
+                            let mut evs = Vec::new();
+                            push_text_with_br(&mut evs, piece, &br_tag);
+                            for ev in evs {
+                                writer.write_event(ev)?;
                             }
                             idx = end_idx + 1;
                             continue;
@@ -282,6 +328,7 @@ struct OpenBlock {
     had_child_block: bool,
     pending_run_start: Option<usize>,
     pending_run_text: String,
+    open_br: Option<usize>,
 }
 
 impl OpenBlock {
@@ -307,16 +354,21 @@ fn flush_mixed_leaf(frame: &mut OpenBlock, blocks: &mut Vec<Block>, insert_befor
         frame.flush_run(blocks, last_end);
     }
     if blocks[frame.block_idx].text.trim().is_empty() {
+        blocks[frame.block_idx].text.clear();
+        blocks[frame.block_idx].runs.clear();
+        blocks[frame.block_idx].br_spans.clear();
         return;
     }
     let text = std::mem::take(&mut blocks[frame.block_idx].text);
     let runs = std::mem::take(&mut blocks[frame.block_idx].runs);
+    let br_spans = std::mem::take(&mut blocks[frame.block_idx].br_spans);
     blocks.push(Block {
         text,
         tag: "span".into(),
         leaf: true,
         insert: Some(InsertPos::Before(insert_before_idx)),
         runs,
+        br_spans,
     });
 }
 
@@ -331,12 +383,14 @@ fn close_orphan(mut frame: OpenBlock, blocks: &mut Vec<Block>, insert_before_idx
     if frame.had_child_block {
         let text = std::mem::take(&mut blocks[frame.block_idx].text);
         let runs = std::mem::take(&mut blocks[frame.block_idx].runs);
+        let br_spans = std::mem::take(&mut blocks[frame.block_idx].br_spans);
         blocks.push(Block {
             text,
             tag: "span".into(),
             leaf: true,
             insert: Some(InsertPos::Before(insert_before_idx)),
             runs,
+            br_spans,
         });
     } else {
         let b = &mut blocks[frame.block_idx];
@@ -356,6 +410,7 @@ fn parse_xhtml(entry_idx: usize, raw_html: &str) -> Result<FileIr> {
 
     let mut events = Vec::new();
     let mut head_end = None;
+    let mut xhtml_prefix: Option<String> = None;
     let mut blocks: Vec<Block> = Vec::new();
     let mut block_stack: Vec<OpenBlock> = Vec::new();
     let mut sup_stack: Vec<(String, usize)> = Vec::new();
@@ -369,10 +424,7 @@ fn parse_xhtml(entry_idx: usize, raw_html: &str) -> Result<FileIr> {
         let ev_idx = events.len();
         match &ev {
             Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => {
-                if body_depth > 0
-                    && sup_stack.is_empty()
-                    && let Some(top) = block_stack.last_mut()
-                {
+                if body_depth > 0 && sup_stack.is_empty() {
                     let piece = match &ev {
                         Event::Text(t) => t.xml10_content().into_owned(),
                         Event::CData(c) => c.xml10_content().into_owned(),
@@ -380,11 +432,32 @@ fn parse_xhtml(entry_idx: usize, raw_html: &str) -> Result<FileIr> {
                         _ => unreachable!(),
                     };
                     if !piece.is_empty() {
-                        blocks[top.block_idx].text.push_str(&piece);
-                        if top.pending_run_start.is_none() {
-                            top.pending_run_start = Some(ev_idx);
+                        if block_stack.is_empty() && !piece.trim().is_empty() {
+                            let block_idx = blocks.len();
+                            blocks.push(Block {
+                                text: String::new(),
+                                tag: "$direct".into(),
+                                leaf: false,
+                                insert: None,
+                                runs: Vec::new(),
+                                br_spans: Vec::new(),
+                            });
+                            block_stack.push(OpenBlock {
+                                block_idx,
+                                tag: "$direct".into(),
+                                had_child_block: true,
+                                pending_run_start: None,
+                                pending_run_text: String::new(),
+                                open_br: None,
+                            });
                         }
-                        top.pending_run_text.push_str(&piece);
+                        if let Some(top) = block_stack.last_mut() {
+                            blocks[top.block_idx].text.push_str(&piece);
+                            if top.pending_run_start.is_none() {
+                                top.pending_run_start = Some(ev_idx);
+                            }
+                            top.pending_run_text.push_str(&piece);
+                        }
                     }
                 }
             }
@@ -397,15 +470,21 @@ fn parse_xhtml(entry_idx: usize, raw_html: &str) -> Result<FileIr> {
                 }
                 match &ev {
                     Event::Start(e) => {
-                        let local = local_tag_name(e.name().as_ref());
+                        let qname = e.name();
+                        let raw_name = qname.as_ref();
+                        let local = local_tag_name(raw_name);
+                        if matches!(local.as_str(), "html" | "body") && xhtml_prefix.is_none() {
+                            xhtml_prefix = tag_prefix(raw_name);
+                        }
                         if local == "body" {
                             body_depth += 1;
                         } else if local == "br" {
                             if body_depth > 0
                                 && sup_stack.is_empty()
-                                && let Some(top) = block_stack.last()
+                                && let Some(top) = block_stack.last_mut()
                             {
                                 blocks[top.block_idx].text.push('\n');
+                                top.open_br = Some(ev_idx);
                             }
                         } else if is_suppress_tag(&local) {
                             sup_stack.push((local, block_stack.len()));
@@ -434,6 +513,7 @@ fn parse_xhtml(entry_idx: usize, raw_html: &str) -> Result<FileIr> {
                                 leaf: false,
                                 insert: None,
                                 runs: Vec::new(),
+                                br_spans: Vec::new(),
                             });
                             block_stack.push(OpenBlock {
                                 block_idx,
@@ -441,17 +521,27 @@ fn parse_xhtml(entry_idx: usize, raw_html: &str) -> Result<FileIr> {
                                 had_child_block: false,
                                 pending_run_start: None,
                                 pending_run_text: String::new(),
+                                open_br: None,
                             });
                         }
                     }
                     Event::Empty(e) => {
                         let local = local_tag_name(e.name().as_ref());
-                        if local == "br"
+                        if local == "br" {
+                            if body_depth > 0
+                                && sup_stack.is_empty()
+                                && let Some(top) = block_stack.last()
+                            {
+                                blocks[top.block_idx].text.push('\n');
+                                blocks[top.block_idx].br_spans.push((ev_idx, ev_idx));
+                            }
+                        } else if is_container_tag(&local)
                             && body_depth > 0
                             && sup_stack.is_empty()
-                            && let Some(top) = block_stack.last()
+                            && let Some(parent) = block_stack.last_mut()
                         {
-                            blocks[top.block_idx].text.push('\n');
+                            parent.had_child_block = true;
+                            flush_mixed_leaf(parent, &mut blocks, ev_idx);
                         }
                     }
                     Event::End(e) => {
@@ -459,7 +549,12 @@ fn parse_xhtml(entry_idx: usize, raw_html: &str) -> Result<FileIr> {
                         if local == "head" {
                             head_end = Some(ev_idx);
                         }
-                        if is_suppress_tag(&local)
+                        if local == "br"
+                            && let Some(top) = block_stack.last_mut()
+                            && let Some(start) = top.open_br.take()
+                        {
+                            blocks[top.block_idx].br_spans.push((start, ev_idx));
+                        } else if is_suppress_tag(&local)
                             && let Some(pos) = sup_stack.iter().rposition(|(t, _)| *t == local)
                         {
                             sup_stack.truncate(pos);
@@ -468,6 +563,13 @@ fn parse_xhtml(entry_idx: usize, raw_html: &str) -> Result<FileIr> {
                                 close_orphan(orphan, &mut blocks, ev_idx);
                             }
                             body_depth = body_depth.saturating_sub(1);
+                        } else if is_container_tag(&local)
+                            && body_depth > 0
+                            && sup_stack.is_empty()
+                            && let Some(parent) = block_stack.last_mut()
+                        {
+                            parent.had_child_block = true;
+                            flush_mixed_leaf(parent, &mut blocks, ev_idx);
                         } else if is_block_tag(&local)
                             && sup_stack.is_empty()
                             && let Some(pos) = block_stack.iter().rposition(|b| b.tag == local)
@@ -494,12 +596,15 @@ fn parse_xhtml(entry_idx: usize, raw_html: &str) -> Result<FileIr> {
                                 } else {
                                     let text = std::mem::take(&mut blocks[frame.block_idx].text);
                                     let runs = std::mem::take(&mut blocks[frame.block_idx].runs);
+                                    let br_spans =
+                                        std::mem::take(&mut blocks[frame.block_idx].br_spans);
                                     blocks.push(Block {
                                         text,
                                         tag: "span".into(),
                                         leaf: true,
                                         insert: Some(InsertPos::Before(ev_idx)),
                                         runs,
+                                        br_spans,
                                     });
                                 }
                             }
@@ -520,9 +625,24 @@ fn parse_xhtml(entry_idx: usize, raw_html: &str) -> Result<FileIr> {
     Ok(FileIr {
         entry_idx,
         has_bom,
+        xhtml_prefix,
         events,
         head_end,
         blocks,
+    })
+}
+
+fn xml_attr_value(e: &BytesStart<'_>, target: &str) -> Option<String> {
+    e.attributes().flatten().find_map(|a| {
+        let key = a.key.as_ref();
+        let local = key.rsplit(':').next().unwrap_or(key);
+        if local == target {
+            a.normalized_value(quick_xml::XmlVersion::default())
+                .ok()
+                .map(|v| v.into_owned())
+        } else {
+            None
+        }
     })
 }
 
@@ -530,57 +650,71 @@ fn spine_content_files(zip: &ZipDoc) -> Result<Vec<String>> {
     let container = zip
         .read_text("META-INF/container.xml")
         .context("EPUB missing META-INF/container.xml")?;
-    let container_doc = roxmltree::Document::parse_with_options(
-        &container,
-        roxmltree::ParsingOptions {
-            allow_dtd: true,
-            ..Default::default()
-        },
-    )?;
-    let raw_opf_path = container_doc
-        .descendants()
-        .find(|n| {
-            n.has_tag_name("rootfile")
-                && n.attribute("media-type") == Some("application/oebps-package+xml")
-                && n.attribute("full-path").is_some()
-        })
-        .or_else(|| {
-            container_doc
-                .descendants()
-                .find(|n| n.has_tag_name("rootfile") && n.attribute("full-path").is_some())
-        })
-        .and_then(|n| n.attribute("full-path"))
+    // Use quick-xml (which never expands DTD entities) to avoid XML entity expansion DoS.
+    let mut creader = Reader::from_str(&container);
+    let mut preferred_opf: Option<String> = None;
+    let mut fallback_opf: Option<String> = None;
+    loop {
+        match creader.read_event().context("parse container.xml")? {
+            Event::Start(e) | Event::Empty(e)
+                if local_tag_name(e.name().as_ref()) == "rootfile" =>
+            {
+                if let Some(fp) = xml_attr_value(&e, "full-path") {
+                    if xml_attr_value(&e, "media-type").as_deref()
+                        == Some("application/oebps-package+xml")
+                    {
+                        preferred_opf = Some(fp);
+                        break;
+                    }
+                    if fallback_opf.is_none() {
+                        fallback_opf = Some(fp);
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    let raw_opf_path = preferred_opf
+        .or(fallback_opf)
         .ok_or_else(|| anyhow!("container.xml has no rootfile/@full-path"))?;
-    let opf_path = join_opf_path("", raw_opf_path);
+    let opf_path = join_opf_path("", &raw_opf_path);
     let opf_dir = opf_path.rsplit_once('/').map_or("", |(d, _)| d);
     let opf_xml = zip
         .read_text(&opf_path)
         .with_context(|| format!("read OPF {opf_path}"))?;
-    let opf = roxmltree::Document::parse_with_options(
-        &opf_xml,
-        roxmltree::ParsingOptions {
-            allow_dtd: true,
-            ..Default::default()
-        },
-    )
-    .context("parse OPF")?;
-    let items: HashMap<&str, (&str, &str, &str)> = opf
-        .descendants()
-        .filter(|n| n.has_tag_name("item"))
-        .filter_map(|n| {
-            Some((
-                n.attribute("id")?,
-                (
-                    n.attribute("href").unwrap_or(""),
-                    n.attribute("media-type").unwrap_or(""),
-                    n.attribute("properties").unwrap_or(""),
-                ),
-            ))
-        })
-        .collect();
+    let mut oreader = Reader::from_str(&opf_xml);
+    let mut items: HashMap<String, (String, String, String)> = HashMap::new();
+    let mut itemrefs: Vec<String> = Vec::new();
+    loop {
+        match oreader.read_event().context("parse OPF")? {
+            Event::Start(e) | Event::Empty(e) => match local_tag_name(e.name().as_ref()).as_str() {
+                "item" => {
+                    if let Some(id) = xml_attr_value(&e, "id") {
+                        items.insert(
+                            id,
+                            (
+                                xml_attr_value(&e, "href").unwrap_or_default(),
+                                xml_attr_value(&e, "media-type").unwrap_or_default(),
+                                xml_attr_value(&e, "properties").unwrap_or_default(),
+                            ),
+                        );
+                    }
+                }
+                "itemref" => {
+                    if let Some(idref) = xml_attr_value(&e, "idref") {
+                        itemrefs.push(idref);
+                    }
+                }
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+    }
     let (mut seen, mut res) = (HashSet::new(), Vec::new());
-    for n in opf.descendants().filter(|n| n.has_tag_name("itemref")) {
-        let Some(&(href, mt, props)) = n.attribute("idref").and_then(|id| items.get(id)) else {
+    for idref in itemrefs {
+        let Some((href, mt, props)) = items.get(&idref) else {
             continue;
         };
         if mt == "application/xhtml+xml" && !props.split_whitespace().any(|p| p == "nav") {
@@ -850,6 +984,87 @@ mod tests {
         assert!(
             ws_html.contains("<em>") && !ws_html.contains("<em></em>"),
             "ws_html={ws_html}"
+        );
+
+        // Prefixed XHTML bilingual output uses matching prefix; <br/> preserved in both modes;
+        // DTD entities in container.xml/OPF do not expand; direct text & <hr/> & <summary> extracted.
+        let adv_src = dir.path().join("adv.epub");
+        let mut zw3 = ZipWriter::new(std::fs::File::create(&adv_src).unwrap());
+        let dtd_container = concat!(
+            r#"<!DOCTYPE container [<!ENTITY x "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">]>"#,
+            r#"<container><rootfiles><rootfile media-type="application/oebps-package+xml" full-path="OEBPS/content.opf"/></rootfiles></container>"#,
+        );
+        let prefixed_ch = concat!(
+            r#"<xhtml:html xmlns:xhtml="http://www.w3.org/1999/xhtml">"#,
+            r#"<xhtml:head><xhtml:title>T</xhtml:title></xhtml:head>"#,
+            r#"<xhtml:body><xhtml:p>Line 1<xhtml:br/>Line 2</xhtml:p>"#,
+            r#"<xhtml:section>Direct<xhtml:hr/>After hr</xhtml:section>"#,
+            r#"<xhtml:details><xhtml:summary>Summary title</xhtml:summary></xhtml:details>"#,
+            r#"</xhtml:body></xhtml:html>"#,
+        );
+        for (name, body) in [
+            ("META-INF/container.xml", dtd_container),
+            (
+                "OEBPS/content.opf",
+                r#"<package><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>"#,
+            ),
+            ("OEBPS/ch1.xhtml", prefixed_ch),
+        ] {
+            zw3.start_file(name, SimpleFileOptions::default()).unwrap();
+            zw3.write_all(body.as_bytes()).unwrap();
+        }
+        zw3.finish().unwrap();
+
+        let mut adv_doc = EpubDoc::open(&adv_src).unwrap();
+        let adv_segs: Vec<String> = adv_doc.segments().into_iter().map(|s| s.text).collect();
+        assert_eq!(
+            adv_segs,
+            vec!["Line 1\nLine 2", "Direct", "After hr", "Summary title"]
+        );
+
+        let adv_bi = dir.path().join("adv-bi.epub");
+        adv_doc
+            .write(
+                &[
+                    (0, "第一行\n第二行".into()),
+                    (1, "直接文本".into()),
+                    (2, "分割后".into()),
+                    (3, "摘要标题".into()),
+                ],
+                &adv_bi,
+                OutputMode::Bilingual,
+            )
+            .unwrap();
+        let adv_bi_html = ZipDoc::load(&adv_bi)
+            .unwrap()
+            .read_text("OEBPS/ch1.xhtml")
+            .unwrap();
+        assert!(roxmltree::Document::parse(&adv_bi_html).is_ok());
+        assert!(
+            adv_bi_html.contains("<xhtml:style type=\"text/css\">"),
+            "bi={adv_bi_html}"
+        );
+        assert!(
+            adv_bi_html.contains("<xhtml:p class=\"hy-zh\">第一行<xhtml:br/>第二行</xhtml:p>"),
+            "bi={adv_bi_html}"
+        );
+
+        let adv_rep = dir.path().join("adv-rep.epub");
+        adv_doc
+            .write(
+                &[(0, "第一行\n第二行很长很长".into())],
+                &adv_rep,
+                OutputMode::Replace,
+            )
+            .unwrap();
+        let adv_rep_html = ZipDoc::load(&adv_rep)
+            .unwrap()
+            .read_text("OEBPS/ch1.xhtml")
+            .unwrap();
+        assert!(roxmltree::Document::parse(&adv_rep_html).is_ok());
+        assert!(
+            adv_rep_html.contains("第一行<xhtml:br/>第二行很长很长"),
+            "rep={adv_rep_html}"
         );
     }
 }

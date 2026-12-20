@@ -4,7 +4,7 @@ import { useJobs } from "./composables/useJobs";
 import { useModels } from "./composables/useModels";
 import { useTheme } from "./composables/useTheme";
 import { useI18n } from "./composables/useI18n";
-import { phase } from "./lib/format";
+import { isModelAvailable, phase } from "./lib/format";
 import JobsPanel from "./components/JobsPanel.vue";
 import SubmissionPanel from "./components/SubmissionPanel.vue";
 import ModelsPanel from "./components/ModelsPanel.vue";
@@ -40,7 +40,7 @@ const connection = computed(() =>
     : !models.connected.value
       ? t("status.offline")
       : t("status.modelsReady", {
-          count: models.models.value.filter((m) => m.available).length,
+          count: models.models.value.filter((m) => isModelAvailable(m)).length,
         }),
 );
 

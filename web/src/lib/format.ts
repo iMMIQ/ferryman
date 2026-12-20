@@ -1,5 +1,6 @@
 import { t, useI18n } from "../composables/useI18n";
 import type { MessageKey } from "./i18n";
+import type { ModelInfo } from "./generated/ModelInfo";
 import type { Job, Phase, Storage } from "./types";
 
 export const storageKeys: Storage[] = ["documents", "remote_fs"];
@@ -134,6 +135,9 @@ export const outputName = (name: string, mode: string) => {
   const dot = name.lastIndexOf(".");
   return `${dot < 0 ? name : name.slice(0, dot)}.${mode === "replace" ? "translated" : "bilingual"}${dot < 0 ? "" : name.slice(dot)}`;
 };
+
+export const isModelAvailable = (m: ModelInfo): boolean =>
+  m.available && (m.source !== "discovered" || m.server_max_active != null);
 
 export const errorText = (error: unknown) =>
   error instanceof Error ? error.message : t("api.genericError");

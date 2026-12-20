@@ -14,6 +14,7 @@ use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const W_NS_STRICT: &str = "http://purl.oclc.org/ooxml/wordprocessingml/main";
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
 struct TextRun {
@@ -38,6 +39,7 @@ struct Par {
 struct DocxPart {
     entry_idx: usize,
     has_bom: bool,
+    w_ns: &'static str,
     events: Vec<Event<'static>>,
     paragraphs: Vec<Par>,
 }
@@ -144,8 +146,16 @@ fn normalize_zip_rel(base_dir: &str, target: &str) -> String {
     parts.join("/")
 }
 
+fn resolve_w_ns(ns: &ResolveResult<'_>) -> Option<&'static str> {
+    match ns {
+        ResolveResult::Bound(Namespace(W_NS)) => Some(W_NS),
+        ResolveResult::Bound(Namespace(W_NS_STRICT)) => Some(W_NS_STRICT),
+        _ => None,
+    }
+}
+
 fn is_w(ns: &ResolveResult<'_>, qname: QName<'_>, local: &str) -> bool {
-    matches!(ns, ResolveResult::Bound(Namespace(W_NS))) && qname.local_name().as_ref() == local
+    resolve_w_ns(ns).is_some() && qname.local_name().as_ref() == local
 }
 
 fn decode_general_ref(r: &BytesRef<'_>) -> String {
@@ -180,6 +190,7 @@ fn parse_part(entry_idx: usize, raw_xml: &str) -> Result<DocxPart> {
     let mut paragraphs: Vec<Par> = Vec::new();
     let mut p_stack: Vec<OpenPar> = Vec::new();
     let mut deleted_depth: usize = 0;
+    let mut detected_w_ns: Option<&'static str> = None;
 
     loop {
         let (ns, event) = reader
@@ -187,6 +198,11 @@ fn parse_part(entry_idx: usize, raw_xml: &str) -> Result<DocxPart> {
             .context("parse WordprocessingML XML")?;
         if matches!(event, Event::Eof) {
             break;
+        }
+        if detected_w_ns.is_none()
+            && let Some(w) = resolve_w_ns(&ns)
+        {
+            detected_w_ns = Some(w);
         }
         let ev_idx = events.len();
         match &event {
@@ -352,6 +368,7 @@ fn parse_part(entry_idx: usize, raw_xml: &str) -> Result<DocxPart> {
     Ok(DocxPart {
         entry_idx,
         has_bom,
+        w_ns: detected_w_ns.unwrap_or(W_NS),
         events,
         paragraphs,
     })
@@ -367,7 +384,7 @@ fn handle_break(
 ) {
     let break_type = e.attributes().flatten().find_map(|a| {
         let (ans, local) = reader.resolver().resolve_attribute(a.key);
-        if matches!(ans, ResolveResult::Bound(Namespace(W_NS))) && local.as_ref() == "type" {
+        if resolve_w_ns(&ans).is_some() && local.as_ref() == "type" {
             a.normalized_value(quick_xml::XmlVersion::default())
                 .ok()
                 .map(|v| v.into_owned())
@@ -432,7 +449,10 @@ fn clone_start_with_space_preserve(orig: &BytesStart<'_>) -> Result<BytesStart<'
         let is_xml_space =
             key == "xml:space" || (key.ends_with(":space") && key.starts_with(XML_NS));
         if !is_xml_space {
-            start.push_attribute(attr);
+            // `quick-xml` wraps pushed attribute values in double quotes without re-escaping,
+            // so escape any literal `"` preserved from single-quoted attributes.
+            let escaped = attr.value.replace('"', "&quot;");
+            start.push_attribute((key, escaped.as_str()));
         }
     }
     start.push_attribute(("xml:space", "preserve"));
@@ -443,6 +463,7 @@ fn write_translated_run(
     writer: &mut Writer<Vec<u8>>,
     orig_start: &BytesStart<'_>,
     text: &str,
+    w_ns: &str,
 ) -> Result<()> {
     let open = clone_start_with_space_preserve(orig_start)?;
     let close_name = open.name().as_ref().to_owned();
@@ -467,14 +488,14 @@ fn write_translated_run(
         writer.write_event(Event::End(close.clone()))?;
         if let Some(c) = ctrl {
             let mut empty = BytesStart::new(if c == '\n' { "w:br" } else { "w:tab" });
-            empty.push_attribute(("xmlns:w", W_NS));
+            empty.push_attribute(("xmlns:w", w_ns));
             writer.write_event(Event::Empty(empty))?;
         }
     }
     Ok(())
 }
 
-fn push_bilingual_content(out: &mut Vec<Event<'static>>, text: &str, with_ns: bool) {
+fn push_bilingual_content(out: &mut Vec<Event<'static>>, text: &str, with_ns: bool, w_ns: &str) {
     let norm = text.replace("\r\n", "\n").replace('\r', "\n");
     for part in norm.split_inclusive(['\n', '\t']) {
         let ctrl = part.chars().last().filter(|c| matches!(c, '\n' | '\t'));
@@ -487,7 +508,7 @@ fn push_bilingual_content(out: &mut Vec<Event<'static>>, text: &str, with_ns: bo
         if !clean.is_empty() {
             let mut t_start = BytesStart::new("w:t");
             if with_ns {
-                t_start.push_attribute(("xmlns:w", W_NS));
+                t_start.push_attribute(("xmlns:w", w_ns));
             }
             t_start.push_attribute(("xml:space", "preserve"));
             out.push(Event::Start(t_start));
@@ -497,7 +518,7 @@ fn push_bilingual_content(out: &mut Vec<Event<'static>>, text: &str, with_ns: bo
         if let Some(c) = ctrl {
             let mut empty = BytesStart::new(if c == '\n' { "w:br" } else { "w:tab" });
             if with_ns {
-                empty.push_attribute(("xmlns:w", W_NS));
+                empty.push_attribute(("xmlns:w", w_ns));
             }
             out.push(Event::Empty(empty));
         }
@@ -516,22 +537,22 @@ fn push_bilingual_rpr(out: &mut Vec<Event<'static>>) {
     out.push(Event::End(BytesEnd::new("w:rPr")));
 }
 
-fn build_bilingual_inline_run(text: &str) -> Vec<Event<'static>> {
+fn build_bilingual_inline_run(text: &str, w_ns: &str) -> Vec<Event<'static>> {
     let mut out = Vec::new();
     let mut r = BytesStart::new("w:r");
-    r.push_attribute(("xmlns:w", W_NS));
+    r.push_attribute(("xmlns:w", w_ns));
     out.push(Event::Start(r));
     push_bilingual_rpr(&mut out);
     out.push(Event::Empty(BytesStart::new("w:br")));
-    push_bilingual_content(&mut out, text, false);
+    push_bilingual_content(&mut out, text, false, w_ns);
     out.push(Event::End(BytesEnd::new("w:r")));
     out
 }
 
-fn build_bilingual_paragraph(text: &str) -> Vec<Event<'static>> {
+fn build_bilingual_paragraph(text: &str, w_ns: &str) -> Vec<Event<'static>> {
     let mut out = Vec::new();
     let mut p = BytesStart::new("w:p");
-    p.push_attribute(("xmlns:w", W_NS));
+    p.push_attribute(("xmlns:w", w_ns));
     out.push(Event::Start(p));
     out.push(Event::Start(BytesStart::new("w:pPr")));
     let mut spacing = BytesStart::new("w:spacing");
@@ -540,7 +561,7 @@ fn build_bilingual_paragraph(text: &str) -> Vec<Event<'static>> {
     out.push(Event::End(BytesEnd::new("w:pPr")));
     out.push(Event::Start(BytesStart::new("w:r")));
     push_bilingual_rpr(&mut out);
-    push_bilingual_content(&mut out, text, false);
+    push_bilingual_content(&mut out, text, false, w_ns);
     out.push(Event::End(BytesEnd::new("w:r")));
     out.push(Event::End(BytesEnd::new("w:p")));
     out
@@ -600,9 +621,9 @@ impl Document for DocxDoc {
                             if let Some(brk_idx) = chunk.break_idx {
                                 let ins = before.entry(brk_idx).or_default();
                                 let mut br = BytesStart::new("w:br");
-                                br.push_attribute(("xmlns:w", W_NS));
+                                br.push_attribute(("xmlns:w", part.w_ns));
                                 ins.push(Event::Empty(br));
-                                push_bilingual_content(ins, text, true);
+                                push_bilingual_content(ins, text, true, part.w_ns);
                             } else {
                                 trailing_chunks.push(text);
                             }
@@ -615,12 +636,12 @@ impl Document for DocxDoc {
                                 before
                                     .entry(end_idx)
                                     .or_default()
-                                    .extend(build_bilingual_inline_run(&combined));
+                                    .extend(build_bilingual_inline_run(&combined, part.w_ns));
                             } else {
                                 after
                                     .entry(end_idx)
                                     .or_default()
-                                    .extend(build_bilingual_paragraph(&combined));
+                                    .extend(build_bilingual_paragraph(&combined, part.w_ns));
                             }
                         }
                     }
@@ -662,7 +683,7 @@ impl Document for DocxDoc {
                     while idx < part.events.len() {
                         if let Some((end_idx, piece)) = run_repls.get(&idx) {
                             if let Event::Start(orig_start) = &part.events[idx] {
-                                write_translated_run(&mut writer, orig_start, piece)?;
+                                write_translated_run(&mut writer, orig_start, piece, part.w_ns)?;
                             }
                             idx = end_idx + 1;
                             continue;
@@ -838,5 +859,40 @@ mod tests {
         let s1_pos = trk_bi_xml.find("第一节").unwrap();
         let sect_p_end = trk_bi_xml.rfind("</w:p>").unwrap();
         assert!(s1_pos < sect_p_end, "xml={trk_bi_xml}");
+
+        // Strict OOXML namespace and single-quoted attribute containing `"` roundtrip cleanly.
+        let strict_in = dir.path().join("strict.docx");
+        let mut zw5 = zip::ZipWriter::new(std::fs::File::create(&strict_in).unwrap());
+        zw5.start_file("word/document.xml", SimpleFileOptions::default())
+            .unwrap();
+        zw5.write_all(
+            concat!(
+                r#"<w:document xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main" xmlns:x="urn:x">"#,
+                r#"<w:body><w:p><w:r><w:t x:a='foo"bar'>Strict hello</w:t></w:r></w:p></w:body></w:document>"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        zw5.finish().unwrap();
+        let mut strict_doc = DocxDoc::open(&strict_in).unwrap();
+        assert_eq!(strict_doc.segments().len(), 1);
+        assert_eq!(strict_doc.segments()[0].text, "Strict hello");
+        let strict_rep = dir.path().join("strict-rep.docx");
+        strict_doc
+            .write(
+                &[(0, "严格模式你好".into())],
+                &strict_rep,
+                OutputMode::Replace,
+            )
+            .unwrap();
+        let strict_rep_xml = ZipDoc::load(&strict_rep)
+            .unwrap()
+            .read_text("word/document.xml")
+            .unwrap();
+        assert!(
+            roxmltree::Document::parse(&strict_rep_xml).is_ok(),
+            "invalid xml: {strict_rep_xml}"
+        );
+        assert!(strict_rep_xml.contains("严格模式你好"));
     }
 }

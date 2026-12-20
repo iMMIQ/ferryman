@@ -147,11 +147,9 @@ impl JobCoordinator {
                 self.events.emit_updated(&e.owner, &e.record);
             }
         }
-        if entries.len() > 1 {
-            self.wake_all();
-        } else {
-            self.wake_one();
-        }
+        // Always store a wakeup permit via `wake_one()` so a single job_worker
+        // between `claim_next()` and `notified().await` never misses a batch enqueue.
+        self.wake_one();
         Ok(())
     }
 
@@ -202,6 +200,7 @@ impl JobCoordinator {
             existing
         };
 
+        let expected_run_seq = existing.run_seq;
         let hash = compute_hash(existing).await.map_err(RetryError::Conflict)?;
 
         let jlock = self.job_lock(id).await;
@@ -211,7 +210,7 @@ impl JobCoordinator {
         }
         match self
             .store
-            .retry_incomplete(owner, id, limit, hash)
+            .retry_incomplete(owner, id, limit, expected_run_seq, hash)
             .await
             .map_err(RetryError::Internal)?
         {

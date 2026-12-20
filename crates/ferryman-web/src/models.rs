@@ -268,16 +268,29 @@ pub(super) async fn delete(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+fn is_blocked_v4(v4: std::net::Ipv4Addr) -> bool {
+    v4.octets()[0] == 0 || v4.is_link_local() || v4 == std::net::Ipv4Addr::new(100, 100, 100, 200)
+}
+
 fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
     match ip {
-        std::net::IpAddr::V4(v4) => v4.is_unspecified() || v4.is_link_local(),
+        std::net::IpAddr::V4(v4) => is_blocked_v4(v4),
         std::net::IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let nat64_v4 = (segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0]).then(|| {
+                std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                )
+            });
             v6.is_unspecified()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xffc0) == 0xfe80
                 || v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
-                || v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| v4.is_unspecified() || v4.is_link_local())
+                || v6.to_ipv4_mapped().is_some_and(is_blocked_v4)
+                || v6.to_ipv4().is_some_and(is_blocked_v4)
+                || nat64_v4.is_some_and(is_blocked_v4)
         }
     }
 }
@@ -301,8 +314,13 @@ async fn validate_destination(
         return Ok(None);
     }
     let port = url.port_or_known_default().unwrap_or(80);
-    match tokio::net::lookup_host((host, port)).await {
-        Ok(addrs) => {
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    {
+        Ok(Ok(addrs)) => {
             let resolved: Vec<std::net::SocketAddr> = addrs.collect();
             for addr in &resolved {
                 ensure!(!is_blocked_ip(addr.ip()), "禁止访问链路本地或未指定地址");
@@ -312,8 +330,8 @@ async fn validate_destination(
             }
             Ok((!resolved.is_empty()).then(|| (host.to_string(), resolved)))
         }
-        Err(_) if require_dns => anyhow::bail!("无法解析模型 API 主机名"),
-        Err(_) => Ok(None),
+        Ok(Err(_)) | Err(_) if require_dns => anyhow::bail!("无法解析模型 API 主机名"),
+        Ok(Err(_)) | Err(_) => Ok(None),
     }
 }
 
@@ -568,7 +586,7 @@ async fn discover_models(
             d["api"]["baseUrl"].as_str().unwrap_or(""),
             d["api"]["apiKey"].as_str().unwrap_or(""),
         );
-        if model_id.is_empty() || base_url.is_empty() {
+        if key.is_empty() || model_id.is_empty() || base_url.is_empty() {
             continue;
         }
         let adapter = if model_id
@@ -633,27 +651,42 @@ async fn discover_models(
     let client = &state.config.client;
     let models: Vec<_> = stream::iter(models)
         .map(|mut m| async move {
-            if m.info.available
-                && let Ok(h) = health_metadata(client, &m.info.target.base_url, &m.api_key).await
-            {
-                m.info.server_max_active = h
-                    .pointer("/scheduler/max_active")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
-                    .filter(|&v| v > 0 && (v as usize) <= tokio::sync::Semaphore::MAX_PERMITS);
-                if let Some(lim) = m.info.server_max_active {
-                    let lim_usize = (lim as usize).min(MAX_CONCURRENCY);
-                    m.info.target.concurrency = lim_usize;
-                    state
-                        .request_limits
-                        .for_scoped_model("discovered", &m.info.target, lim_usize);
-                }
-                if let Some(ctx) = h["max_context"]
-                    .as_u64()
-                    .filter(|n| (512..=2_000_000).contains(n))
+            if m.info.available {
+                let probed = if validate_destination(&m.info.target.base_url, true)
+                    .await
+                    .is_ok()
                 {
-                    m.info.target.context_length = ctx as u32;
-                    m.info.target.max_output_tokens = (ctx as u32 / 2).min(8192);
+                    health_metadata(client, &m.info.target.base_url, &m.api_key)
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+                if let Some(h) = probed {
+                    m.info.server_max_active = h
+                        .pointer("/scheduler/max_active")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&v| v > 0 && (v as usize) <= tokio::sync::Semaphore::MAX_PERMITS);
+                    if let Some(lim) = m.info.server_max_active {
+                        let lim_usize = (lim as usize).min(MAX_CONCURRENCY);
+                        m.info.target.concurrency = lim_usize;
+                        state.request_limits.for_scoped_model(
+                            "discovered",
+                            &m.info.target,
+                            lim_usize,
+                        );
+                    }
+                    if let Some(ctx) = h["max_context"]
+                        .as_u64()
+                        .filter(|n| (512..=2_000_000).contains(n))
+                    {
+                        m.info.target.context_length = ctx as u32;
+                        m.info.target.max_output_tokens = (ctx as u32 / 2).min(8192);
+                    }
+                }
+                if m.info.server_max_active.is_none() {
+                    m.info.available = false;
                 }
             }
             m

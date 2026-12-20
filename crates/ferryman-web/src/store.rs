@@ -526,12 +526,16 @@ impl JobStore {
         owner: String,
         id: Uuid,
         limit: usize,
+        expected_run_seq: u64,
         hash: Option<String>,
     ) -> Result<RetryJobOutcome> {
         self.tx(move |tx| {
             let Some(mut e) = load_job(tx, Some(&owner), id)? else {
                 return Ok(RetryJobOutcome::NotFound);
             };
+            if e.run_seq != expected_run_seq {
+                return Ok(RetryJobOutcome::NotRetryable);
+            }
             let ok = matches!(e.record.status, JobStatus::Failed | JobStatus::Cancelled)
                 || (e.record.status == JobStatus::Completed && e.record.failed_segments > 0);
             if !ok {

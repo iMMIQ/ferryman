@@ -25,6 +25,7 @@ import {
   errorText,
   outputName,
   generateUuid,
+  isModelAvailable,
 } from "../lib/format";
 import { t } from "../composables/useI18n";
 import { useToast } from "../composables/useToast";
@@ -237,7 +238,7 @@ watch(
     if (!loaded || !connected || locked.value) return;
     const stillValid = list.some((m) => m.target.id === s.model_id);
     if (!s.model_id || !stillValid) {
-      s.model_id = list.find((m) => m.available)?.target.id || "";
+      s.model_id = list.find((m) => isModelAvailable(m))?.target.id || "";
     }
   },
   { immediate: true },
@@ -320,7 +321,7 @@ async function preview() {
   if (s.sourceMode === "mounted" && s.strategy === "directory" && !s.save)
     return void (s.error = t("create.errNoSaveDir"));
   if (!s.model_id) return void (s.error = t("create.errNoModel"));
-  if (!selModel.value?.available)
+  if (!selModel.value || !isModelAvailable(selModel.value))
     return void (s.error = t("create.errUnavailableModel"));
   if (!s.target.trim()) return void (s.error = t("create.errEmptyTarget"));
 
@@ -740,12 +741,16 @@ defineExpose({ chooseFile, addDroppedFiles });
                   v-for="m in models.models.value"
                   :key="m.target.id"
                   :value="m.target.id"
-                  :disabled="!m.available"
+                  :disabled="!isModelAvailable(m)"
                 >
                   {{ m.target.name
                   }}{{
                     m.source === "custom" ? t("create.modelCustomSuffix") : ""
-                  }}{{ !m.available ? t("create.modelUnavailableSuffix") : "" }}
+                  }}{{
+                    !isModelAvailable(m)
+                      ? t("create.modelUnavailableSuffix")
+                      : ""
+                  }}
                 </option>
               </select>
             </div>
@@ -774,7 +779,7 @@ defineExpose({ chooseFile, addDroppedFiles });
           </div>
 
           <div
-            v-if="selModel && !selModel.available"
+            v-if="selModel && !isModelAvailable(selModel)"
             class="notice error"
             role="alert"
           >

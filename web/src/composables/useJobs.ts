@@ -15,11 +15,24 @@ const ACTIVE_KEY = ["jobs", "active"] as const;
 
 const isStaleActive = (cand: Job, known: Job | undefined) =>
   !!known &&
-  (cand.updated_at < known.updated_at ||
-    (terminal(known) &&
-      !terminal(cand) &&
-      cand.updated_at <= known.updated_at &&
-      cand.created_at <= known.created_at));
+  terminal(known) &&
+  !terminal(cand) &&
+  cand.updated_at <= known.updated_at &&
+  cand.created_at <= known.created_at;
+
+const pickFresherActive = (cand: Job, known: Job | undefined): Job => {
+  if (!known || terminal(known)) return cand;
+  if (known.updated_at > cand.updated_at) return known;
+  if (
+    known.updated_at === cand.updated_at &&
+    known.status === cand.status &&
+    known.status === "translating" &&
+    (known.completed > cand.completed || known.translated > cand.translated)
+  ) {
+    return known;
+  }
+  return cand;
+};
 
 export function useJobs() {
   const toast = useToast();
@@ -100,6 +113,17 @@ export function useJobs() {
     for (const j of items) {
       const prev = byId[j.id];
       if (!authoritative && isStaleActive(j, prev)) continue;
+      if (
+        prev &&
+        !terminal(prev) &&
+        !terminal(j) &&
+        prev.status === j.status &&
+        j.status === "translating" &&
+        j.updated_at <= prev.updated_at &&
+        (prev.completed > j.completed || prev.translated > j.translated)
+      ) {
+        continue;
+      }
       trackStart(prev, j);
       byId[j.id] = j;
     }
@@ -179,9 +203,9 @@ export function useJobs() {
   );
 
   const activeJobs = computed(() =>
-    (activeQuery.data.value?.jobs ?? []).filter(
-      (j) => !isStaleActive(j, byId[j.id]),
-    ),
+    (activeQuery.data.value?.jobs ?? [])
+      .filter((j) => !isStaleActive(j, byId[j.id]))
+      .map((j) => pickFresherActive(j, byId[j.id])),
   );
 
   const jobs = computed(() => {
@@ -189,8 +213,8 @@ export function useJobs() {
     const live = new Map(activeJobs.value.map((j) => [j.id, j]));
     return items.map((j) => {
       const l = live.get(j.id);
-      if (!l || terminal(j) || isStaleActive(l, j)) return j;
-      return l;
+      if (!l || terminal(j)) return j;
+      return pickFresherActive(j, l);
     });
   });
 
@@ -418,6 +442,7 @@ export function useJobs() {
         if (searchTimer) {
           clearTimeout(searchTimer);
           searchTimer = null;
+          debouncedSearch.value = searchInput.value;
         }
         phaseFilter.value = v;
         cursors.value = [null];

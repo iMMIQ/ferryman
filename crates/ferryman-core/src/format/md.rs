@@ -23,6 +23,64 @@ struct Span {
     text: String,
 }
 
+fn line_indent(line: &str) -> usize {
+    line.bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count()
+}
+
+fn is_yaml_block_scalar_header(trimmed: &str) -> bool {
+    let after = if let Some((_, v)) = trimmed.split_once(':') {
+        v
+    } else if let Some(v) = trimmed.strip_prefix('-') {
+        if v.is_empty() || v.starts_with([' ', '\t']) {
+            v
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    };
+    let val = after.trim_start();
+    let Some(rest) = val.strip_prefix('|').or_else(|| val.strip_prefix('>')) else {
+        return false;
+    };
+    let rest_no_comment = match rest.find('#') {
+        Some(idx) if idx == 0 || rest.as_bytes()[idx - 1].is_ascii_whitespace() => &rest[..idx],
+        _ => rest,
+    };
+    let indicator = rest_no_comment.trim();
+    indicator.len() <= 2
+        && indicator
+            .bytes()
+            .all(|b| matches!(b, b'+' | b'-' | b'1'..=b'9'))
+}
+
+fn strip_toml_inline_comment(trimmed: &str) -> &str {
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        if let Some(q) = quote {
+            if q == b'"' && bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == q {
+                quote = None;
+            }
+        } else {
+            match bytes[i] {
+                b'"' | b'\'' => quote = Some(bytes[i]),
+                b'#' => return trimmed[..i].trim_end(),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    trimmed
+}
+
 fn update_frontmatter_delims(
     line: &str,
     is_yaml: bool,
@@ -32,10 +90,12 @@ fn update_frontmatter_delims(
 ) {
     let bytes = line.as_bytes();
     let mut i = 0;
+    let mut can_start_token = true;
     while i < bytes.len() {
         if let Some(delim) = *multi_quote {
             if bytes[i..].starts_with(delim.as_bytes()) {
                 *multi_quote = None;
+                can_start_token = false;
                 i += 3;
             } else if delim == "\"\"\"" && bytes[i] == b'\\' {
                 i += 2;
@@ -55,6 +115,7 @@ fn update_frontmatter_delims(
             }
             if bytes[i] == q as u8 {
                 *open_quote = None;
+                can_start_token = false;
             }
             i += 1;
             continue;
@@ -64,24 +125,49 @@ fn update_frontmatter_delims(
         }
         if !is_yaml && bytes[i..].starts_with(b"\"\"\"") {
             *multi_quote = Some("\"\"\"");
+            can_start_token = false;
             i += 3;
             continue;
         }
         if !is_yaml && bytes[i..].starts_with(b"'''") {
             *multi_quote = Some("'''");
+            can_start_token = false;
             i += 3;
             continue;
         }
         match bytes[i] {
-            b'"' => {
+            b' ' | b'\t' => {}
+            b'"' if !is_yaml || can_start_token => {
                 *open_quote = Some('"');
+                can_start_token = false;
             }
-            b'\'' => {
+            b'\'' if !is_yaml || can_start_token => {
                 *open_quote = Some('\'');
+                can_start_token = false;
             }
-            b'[' | b'{' => *bracket_depth += 1,
-            b']' | b'}' => *bracket_depth = bracket_depth.saturating_sub(1),
-            _ => {}
+            b'[' | b'{' if !is_yaml || can_start_token || *bracket_depth > 0 => {
+                *bracket_depth += 1;
+                can_start_token = true;
+            }
+            b']' | b'}' if !is_yaml || *bracket_depth > 0 => {
+                *bracket_depth = bracket_depth.saturating_sub(1);
+                can_start_token = false;
+            }
+            b',' => {
+                can_start_token = true;
+            }
+            b':' if is_yaml && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()) => {
+                can_start_token = true;
+            }
+            b'-' if is_yaml
+                && can_start_token
+                && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()) =>
+            {
+                can_start_token = true;
+            }
+            _ => {
+                can_start_token = false;
+            }
         }
         i += 1;
     }
@@ -116,12 +202,20 @@ impl MdDoc {
             let mut bracket_depth: usize = 0;
             let mut multi_quote: Option<&'static str> = None;
             let mut open_quote: Option<char> = None;
+            let mut block_scalar_indent: Option<usize> = None;
             for (i, line) in body.split_inclusive('\n').enumerate() {
                 end += line.len();
                 if i == 0 {
                     continue;
                 }
                 let trimmed = line.trim();
+                let indent = line_indent(line);
+                if let Some(base_indent) = block_scalar_indent {
+                    if trimmed.is_empty() || indent > base_indent {
+                        continue;
+                    }
+                    block_scalar_indent = None;
+                }
                 if multi_quote.is_none()
                     && open_quote.is_none()
                     && bracket_depth == 0
@@ -139,17 +233,26 @@ impl MdDoc {
                 if !in_multiline && (trimmed.is_empty() || trimmed.starts_with('#')) {
                     continue;
                 }
-                let indented = line.starts_with([' ', '\t']);
+                let indented = indent > 0;
                 if !in_multiline {
+                    let toml_head = if is_yaml {
+                        ""
+                    } else {
+                        strip_toml_inline_comment(trimmed)
+                    };
                     if trimmed.contains(sep) {
                         has_kv = true;
                     } else if !indented
                         && !(is_yaml && (trimmed == "-" || trimmed.starts_with("- ")))
-                        && !(!is_yaml && trimmed.starts_with('[') && trimmed.ends_with(']'))
+                        && !(!is_yaml && toml_head.starts_with('[') && toml_head.ends_with(']'))
                     {
                         valid = false;
                         break;
                     }
+                }
+                if is_yaml && !in_multiline && is_yaml_block_scalar_header(trimmed) {
+                    block_scalar_indent = Some(indent);
+                    continue;
                 }
                 update_frontmatter_delims(
                     trimmed,
@@ -443,10 +546,21 @@ mod tests {
 
         // Multi-line unindented TOML arrays and triple-quoted strings stay protected in frontmatter.
         let toml_fm = MdDoc::parse(
-            "+++\ntitle = \"Keep\"\ntags = [\n\"rust\",\n\"docs\"\n]\ndesc = \"\"\"\nline 1\nline 2\n\"\"\"\n+++\n\nTranslate me.\n"
+            "+++\ntitle = \"Keep\"\n[params] # inline comment on table header\ndark = true\ntags = [\n\"rust\",\n\"docs\"\n]\ndesc = \"\"\"\nline 1\nline 2\n\"\"\"\n+++\n\nTranslate me.\n"
                 .into(),
         );
         let toml_segs: Vec<String> = toml_fm.segments().into_iter().map(|s| s.text).collect();
         assert_eq!(toml_segs, vec!["Translate me."]);
+
+        // Unquoted apostrophes and YAML block scalars in frontmatter must not swallow body sections.
+        let yaml_apos = MdDoc::parse(
+            "---\ntitle: It's a Guide to Rust\ndescription: |\n  Don't panic.\n---\n\nFirst section: don't skip this!\n\n---\n\nSecond section.\n"
+                .into(),
+        );
+        let yaml_segs: Vec<String> = yaml_apos.segments().into_iter().map(|s| s.text).collect();
+        assert_eq!(
+            yaml_segs,
+            vec!["First section: don't skip this!", "Second section."]
+        );
     }
 }

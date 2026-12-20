@@ -111,7 +111,15 @@ fn ignorable(ch: char) -> bool {
             unicode_bidi::bidi_class(ch),
             BN | LRE | RLE | PDF | LRO | RLO | LRI | RLI | FSI | PDI
         )
-        || matches!(ch, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{e0100}'..='\u{e01ef}'
+        )
 }
 
 fn normalize_pdf_text(text: &str, keep_newlines: bool) -> String {
@@ -173,20 +181,28 @@ impl Fonts {
         Ok(Self { fonts })
     }
 
-    pub(super) fn shape(&self, text: &str) -> Result<Line> {
-        let clean = normalize_pdf_text(text, false);
-        self.shape_dir(&clean, None)
-    }
-
-    fn shape_dir(&self, text: &str, base: Option<Level>) -> Result<Line> {
-        let faces: Vec<_> = self
-            .fonts
+    fn build_faces(&self) -> Result<Vec<rustybuzz::Face<'_>>> {
+        self.fonts
             .iter()
             .map(|f| {
                 rustybuzz::Face::from_slice(&f.data, f.index)
                     .ok_or_else(|| anyhow!("invalid PDF shaping font"))
             })
-            .collect::<Result<_>>()?;
+            .collect()
+    }
+
+    pub(super) fn shape(&self, text: &str) -> Result<Line> {
+        let clean = normalize_pdf_text(text, false);
+        let faces = self.build_faces()?;
+        self.shape_dir(&faces, &clean, None)
+    }
+
+    fn shape_dir(
+        &self,
+        faces: &[rustybuzz::Face<'_>],
+        text: &str,
+        base: Option<Level>,
+    ) -> Result<Line> {
         let bidi = BidiInfo::new(text, base);
         let mut shaped_pieces = Vec::new();
         for p in &bidi.paragraphs {
@@ -317,15 +333,16 @@ impl Fonts {
         } else {
             100.0
         };
+        let faces = self.build_faces()?;
         let mut size = safe_init.max(super::TR_MIN_SIZE);
         loop {
             let mut lines = Vec::new();
             let bidi = BidiInfo::new(text, None);
             for p in &bidi.paragraphs {
                 for l in wrap(&text[p.range.clone()], width / size, |s| {
-                    Ok(self.shape_dir(s, Some(p.level))?.width)
+                    Ok(self.shape_dir(&faces, s, Some(p.level))?.width)
                 })? {
-                    lines.push(self.shape_dir(&l, Some(p.level))?);
+                    lines.push(self.shape_dir(&faces, &l, Some(p.level))?);
                 }
             }
             if lines.len() as f64 * size * super::TR_LEADING <= height || size <= super::TR_MIN_SIZE
